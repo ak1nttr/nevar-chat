@@ -9,12 +9,13 @@ use iroh::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    files::Attachment,
     room_chat::RoomMessage,
     rooms::{Op, RoomId},
 };
 
 /// Upper bound for one message; anything larger is a broken or hostile peer.
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// How I see the other person. Sent on connect and whenever it changes,
 /// so both sides can reconcile (see `Service::reconcile`).
@@ -75,6 +76,8 @@ pub enum Control {
     RoomSync { room: RoomId, have: Vec<(EndpointId, u64)> },
     /// Messages in rooms we share: new ones, or ones you asked for.
     RoomMessages { messages: Vec<RoomMessage> },
+    /// A text message with a file. The file itself comes on its own stream when asked for.
+    ChatFile { id: u64, text: String, file: Attachment },
 }
 
 /// Room messages per [`Control::RoomMessages`]: at the longest, still well under [`MAX_MESSAGE`].

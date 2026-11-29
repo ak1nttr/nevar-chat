@@ -17,7 +17,7 @@ use nevar_core::{
     EndpointId,
     audio::{FRAME_SAMPLES, Frame, SAMPLE_RATE, STEREO_SAMPLES, StereoFrame, virtual_card::MicSource},
     rooms::RoomId,
-    service::{AppState, AudioMode, CallPhase, Event, Notice, RoomView, Service},
+    service::{AppState, AudioMode, CallPhase, Event, FileSource, Notice, RoomView, Service},
     store::{ContactState, Mode},
 };
 use tokio::{
@@ -276,11 +276,24 @@ impl Bot {
                     Err(e) => println!("! Yazamadım: {e:#}"),
                 }
             }
+            "resim" | "dosya" => {
+                let Some(room) = state.rooms.iter().find(|r| r.role.is_some()) else { return println!("Gönderecek oda yok.") };
+                let Ok(id) = room.id.parse::<RoomId>() else { return };
+                let (name, bytes) = if fold(sub) == "resim" { ("bot-resmi.png".to_string(), test_picture()) } else { ("bot-dosyasi.bin".to_string(), vec![7u8; 3 * 1024 * 1024]) };
+                let service = self.service.clone();
+                let room_name = room.name.clone();
+                tokio::spawn(async move {
+                    match service.send_room_file(id, FileSource::Bytes { name: name.clone(), bytes }, "").await {
+                        Ok(()) => println!("⌂ \"{room_name}\" odasına {name} gönderdim."),
+                        Err(e) => println!("! Gönderemedim: {e:#}"),
+                    }
+                });
+            }
             "takip" => {
                 self.follow = !matches!(fold(rest).as_str(), "kapat" | "dur" | "yok");
                 println!("⌂ Odalara kendiliğimden {}.", if self.follow { "girip çıkıyorum" } else { "girmiyorum" });
             }
-            _ => println!("Kullanım: oda [liste | kur <ad> | gir <ad> | yaz <mesaj> | takip kapat]"),
+            _ => println!("Kullanım: oda [liste | kur <ad> | gir <ad> | yaz <mesaj> | resim | dosya | takip kapat]"),
         }
     }
 
@@ -492,6 +505,7 @@ Komutlar:
   oda gir <ad>      odaya girer (biri odadaysa zaten kendiliğimden girerim)
   oda yaz <mesaj>   içinde olduğum (ya da ilk) odanın sohbetine yazar
                     odada içinde \"bot\" geçen mesajlara cevap veririm
+  oda resim         ilk odaya bir test resmi gönderir (dosya: 3 MB'lık bir dosya)
   oda takip kapat   odalara kendiliğimden girmeyi bırakır (takip aç: geri açar)
   yankı             sesini {ECHO_SECONDS} sn sonra geri yollar (görüşmede varsayılan)
   müzik             müzik kanalından stereo melodi paylaşır (müzik dur: durdurur)
@@ -597,4 +611,16 @@ impl MicSource for BotMic {
             _ => [0.0; FRAME_SAMPLES],
         }
     }
+}
+
+/// A colourful 800x500 PNG, different every time, for trying pictures in chats.
+fn test_picture() -> Vec<u8> {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let shift = (seed % 255) as u8;
+    let img = image::RgbImage::from_fn(800, 500, |x, y| {
+        image::Rgb([(x / 4) as u8 ^ shift, (y / 2) as u8, ((x + y) / 6) as u8 ^ shift.rotate_left(3)])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).expect("encoding a PNG");
+    out.into_inner()
 }

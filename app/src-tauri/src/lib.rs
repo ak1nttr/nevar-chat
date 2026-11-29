@@ -7,11 +7,13 @@ use std::str::FromStr;
 use nevar_core::{
     EndpointId,
     hotkeys::Hotkeys,
+    files::{self, FileHash},
     rooms::RoomId,
-    service::{AppState, CallStatsView, Event, MessageView, MicTestView, RoomLineView, Service},
+    service::{AppState, CallStatsView, Event, FileSource, MessageView, MicTestView, RoomLineView, Service},
     store::Settings,
 };
 use serde::Serialize;
+use tauri_plugin_dialog::DialogExt;
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
     menu::{Menu, MenuItem},
@@ -272,9 +274,88 @@ fn mark_room_read(service: State<Service>, room: String) -> CmdResult {
     Ok(())
 }
 
+/// A file someone named by its hash in a chat.
+fn parse_hash(hash: &str) -> CmdResult<FileHash> {
+    files::parse_hex(hash).ok_or_else(|| "invalid file".to_string())
+}
+
+/// Opens Windows' file picker; empty if the user closed it.
 #[tauri::command]
-fn set_welcome(service: State<Service>, room: String, text: String) -> CmdResult {
-    service.set_welcome(parse_room(&room)?, &text).map_err(err)
+async fn pick_files(app: AppHandle) -> CmdResult<Vec<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().set_title("Dosya gönder").pick_files(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|_| "picker closed".to_string())?;
+    Ok(picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// Sends files from disk to a friend (`to`) or into a room (`room`), text with the first.
+#[tauri::command]
+async fn send_files(
+    service: State<'_, Service>,
+    to: Option<String>,
+    room: Option<String>,
+    paths: Vec<String>,
+    text: String,
+) -> CmdResult {
+    for (i, path) in paths.into_iter().enumerate() {
+        let source = FileSource::Path(path.into());
+        let text = if i == 0 { text.as_str() } else { "" };
+        send_one(&service, to.as_deref(), room.as_deref(), source, text).await?;
+    }
+    Ok(())
+}
+
+/// Sends bytes pasted into the chat (a screenshot, usually). The bytes are the request
+/// body; where to and the file name come as headers, since JSON would bloat them.
+#[tauri::command]
+async fn send_pasted(service: State<'_, Service>, request: tauri::ipc::Request<'_>) -> CmdResult {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("no file in the request".into()) };
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let name = header("x-name").unwrap_or_else(|| "ekran.png".into());
+    let source = FileSource::Bytes { name, bytes: bytes.clone() };
+    send_one(&service, header("x-to").as_deref(), header("x-room").as_deref(), source, "").await
+}
+
+async fn send_one(service: &Service, to: Option<&str>, room: Option<&str>, source: FileSource, text: &str) -> CmdResult {
+    match (to, room) {
+        (Some(to), _) => service.send_file(&parse_id(to)?, source, text).await.map_err(err),
+        (None, Some(room)) => service.send_room_file(parse_room(room)?, source, text).await.map_err(err),
+        (None, None) => Err("nowhere to send it".into()),
+    }
+}
+
+#[tauri::command]
+fn download_file(service: State<Service>, hash: String) -> CmdResult {
+    service.download_file(&parse_hash(&hash)?).map_err(err)
+}
+
+/// Opens a file with whatever Windows opens that kind of file with.
+#[tauri::command]
+fn open_file(service: State<Service>, hash: String) -> CmdResult {
+    let path = service.file_path(&parse_hash(&hash)?).ok_or("that file isn't here yet")?;
+    std::process::Command::new("explorer").arg(path).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Shows a file selected in an Explorer window.
+#[tauri::command]
+fn reveal_file(service: State<Service>, hash: String) -> CmdResult {
+    let path = service.file_path(&parse_hash(&hash)?).ok_or("that file isn't here yet")?;
+    let mut explorer = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        explorer.raw_arg(format!("/select,\"{}\"", path.display()));
+    }
+    explorer.spawn().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -464,6 +545,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         // Closing the window keeps nevar running in the tray, so friends can still reach you.
         // Quitting is in the tray menu.
         .on_window_event(|window, event| match event {
@@ -482,6 +564,8 @@ pub fn run() {
             let service = tauri::async_runtime::block_on(Service::start(&data_dir, move |e| {
                 forward_event(&handle, e)
             }))?;
+            // Shared files show in the chat straight from their folder.
+            app.asset_protocol_scope().allow_directory(service.files_dir(), true)?;
             app.manage(service);
             app.manage(overlay::Overlay::default());
             let handle = app.handle().clone();
@@ -537,7 +621,12 @@ pub fn run() {
             send_room_message,
             get_room_messages,
             mark_room_read,
-            set_welcome,
+            pick_files,
+            send_files,
+            send_pasted,
+            download_file,
+            open_file,
+            reveal_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building nevar")

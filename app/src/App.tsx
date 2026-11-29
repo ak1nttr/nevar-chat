@@ -28,7 +28,7 @@ const scene = new URLSearchParams(location.search).get("scene");
 function firstPage(): Page {
   if (scene === "settings") return { kind: "settings" };
   if (scene === "chat") return { kind: "chat", id: "cb72014711aa0e5c2b9d8f3e4a1b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b" };
-  if (scene === "room") return { kind: "room", id: "1001" };
+  if (scene === "room" || scene === "room-members" || scene === "room-media") return { kind: "room", id: "1001" };
   if (scene === "new-room") return { kind: "newRoom" };
   if (scene === "room-settings") return { kind: "roomSettings", id: "1001" };
   return { kind: "home" };

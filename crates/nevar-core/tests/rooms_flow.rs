@@ -255,9 +255,6 @@ async fn room_chat_reaches_people_who_were_away() {
     }
     assert_eq!(a.service.room_messages(id).iter().filter(|l| l.kind == "joined").count(), 2);
 
-    a.service.set_welcome(id, "Hoş geldiniz!").unwrap();
-    b.wait_for("welcome", |s| room(s, id).is_some_and(|r| r.welcome == "Hoş geldiniz!")).await;
-
     a.service.send_room_message(id, "selam").unwrap();
     b.wait_texts(id, &["Ayse: selam"]).await;
     c.wait_texts(id, &["Ayse: selam"]).await;
@@ -280,4 +277,87 @@ async fn room_chat_reaches_people_who_were_away() {
     // Someone who isn't in the room can't write in it.
     let outsider = Peer::start("Dilek").await;
     assert!(outsider.service.send_room_message(id, "ben de").is_err());
+}
+
+/// Waits until `p` has the file and returns its bytes.
+async fn file_arrives(p: &Peer, hash: &str) -> Vec<u8> {
+    let hash = nevar_core::files::parse_hex(hash).unwrap();
+    for _ in 0..600 {
+        if let Some(path) = p.service.file_path(&hash) {
+            return std::fs::read(path).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the file never came");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_reach_people_from_whoever_has_them() {
+    use nevar_core::service::FileSource;
+    let (mut a, b, mut c) = tokio::join!(Peer::start("Ayse"), Peer::start("Burak"), Peer::start("Cem"));
+    befriend(&a, &b).await;
+    befriend(&a, &c).await;
+    let id = a.service.create_room("Oyun", &[b.id(), c.id()]).unwrap();
+    for p in [&b, &c] {
+        p.wait_for("invited", |s| room(s, id).is_some()).await;
+        p.service.answer_room_invite(id, true).unwrap();
+    }
+    a.wait_for("both in", |s| room(s, id).is_some_and(|r| r.members.len() == 3)).await;
+
+    // Cem is away when Ayse shares a sound; Burak gets it by himself (sounds come on their own).
+    c.service.shutdown().await;
+    let song: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    a.service
+        .send_room_file(id, FileSource::Bytes { name: "şarkı.mp3".into(), bytes: song.clone() }, "dinleyin")
+        .await
+        .unwrap();
+    let line = a.service.room_messages(id).into_iter().find(|l| l.file.is_some()).unwrap();
+    let hash = line.file.unwrap().hash;
+    assert_eq!(file_arrives(&b, &hash).await, song);
+
+    // Ayse goes away too; Cem comes back and gets both the message and the file from Burak.
+    a.service.shutdown().await;
+    c.restart().await;
+    c.wait_texts(id, &["Ayse: dinleyin"]).await;
+    assert_eq!(file_arrives(&c, &hash).await, song);
+
+    // Other files wait for a click.
+    a.restart().await;
+    let doc = vec![42u8; 50_000];
+    a.service.send_room_file(id, FileSource::Bytes { name: "notlar.pdf".into(), bytes: doc.clone() }, "").await.unwrap();
+    let wait_line = || async {
+        for _ in 0..600 {
+            if let Some(f) = b.service.room_messages(id).into_iter().filter_map(|l| l.file).find(|f| f.name == "notlar.pdf") {
+                return f;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the pdf never showed up");
+    };
+    let pdf = wait_line().await;
+    assert_eq!(pdf.state, "missing");
+    b.service.download_file(&nevar_core::files::parse_hex(&pdf.hash).unwrap()).unwrap();
+    assert_eq!(file_arrives(&b, &pdf.hash).await, doc);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_between_friends() {
+    use nevar_core::service::FileSource;
+    let (a, b) = tokio::join!(Peer::start("Ayse"), Peer::start("Burak"));
+    befriend(&a, &b).await;
+    let picture = vec![7u8; 120_000];
+    a.service
+        .send_file(&b.id(), FileSource::Bytes { name: "ekran.png".into(), bytes: picture.clone() }, "bak")
+        .await
+        .unwrap();
+    let a_id = a.id();
+    let mut hash = None;
+    for _ in 0..300 {
+        hash = b.service.messages(&a_id).into_iter().find_map(|m| m.file.map(|f| f.hash));
+        if hash.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(file_arrives(&b, &hash.expect("the message came")).await, picture);
 }

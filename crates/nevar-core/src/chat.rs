@@ -24,6 +24,8 @@ pub struct Message {
     pub text: String,
     /// Unix milliseconds, by this PC's clock, when it was sent or arrived.
     pub at_ms: u64,
+    #[serde(default)]
+    pub file: Option<crate::files::Attachment>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,7 +118,7 @@ mod tests {
     }
 
     fn msg(id: u64, from_me: bool) -> Message {
-        Message { id, from_me, text: format!("m{id}"), at_ms: id }
+        Message { id, from_me, text: format!("m{id}"), at_ms: id, file: None }
     }
 
     #[test]

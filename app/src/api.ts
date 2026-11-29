@@ -94,8 +94,6 @@ export interface Room {
   invited: RoomMember[];
   /** We get a notification when someone goes in. */
   notify: boolean;
-  /** What everyone sees at the top of the chat; empty for none. */
-  welcome: string;
   /** Chat messages not read yet. */
   unread: number;
 }
@@ -111,6 +109,7 @@ export interface RoomLine {
   author: string;
   text: string;
   atMs: number;
+  file: FileView | null;
 }
 
 export interface Person {
@@ -128,7 +127,32 @@ export interface Message {
   fromMe: boolean;
   text: string;
   atMs: number;
+  file: FileView | null;
 }
+
+export type FileKind = "image" | "audio" | "video" | "file";
+
+/** A file in a message, and how far along getting it is. */
+export interface FileView {
+  /** Names the file for downloading, opening and showing it. */
+  hash: string;
+  name: string;
+  size: number;
+  kind: FileKind;
+  /** Small JPEG, base64, for images. */
+  preview: string | null;
+  width: number | null;
+  height: number | null;
+  /** "missing": not fetched yet; "failed": nobody online had it. */
+  state: "ready" | "downloading" | "failed" | "missing";
+  /** Bytes we have so far. */
+  done: number;
+  /** On disk, once it's here. */
+  path: string | null;
+}
+
+/** Where a file goes: a friend's chat or a room's. */
+export type ChatTarget = { to: string } | { room: string };
 
 export interface MicTest {
   level: number;
@@ -271,7 +295,17 @@ export const api = {
   sendRoomMessage: (room: string, text: string) => invoke<void>("send_room_message", { room, text }),
   getRoomMessages: (room: string) => invoke<RoomLine[]>("get_room_messages", { room }),
   markRoomRead: (room: string) => invoke<void>("mark_room_read", { room }),
-  setWelcome: (room: string, text: string) => invoke<void>("set_welcome", { room, text }),
+  pickFiles: () => invoke<string[]>("pick_files"),
+  sendFiles: (target: ChatTarget, paths: string[], text = "") =>
+    invoke<void>("send_files", { to: null, room: null, ...target, paths, text }),
+  /** Bytes go as the raw request body; JSON would make a screenshot four times bigger. */
+  sendPasted: (target: ChatTarget, bytes: Uint8Array, name: string) =>
+    invoke<void>("send_pasted", bytes, {
+      headers: { "x-name": name, ...("to" in target ? { "x-to": target.to } : { "x-room": target.room }) },
+    }),
+  downloadFile: (hash: string) => invoke<void>("download_file", { hash }),
+  openFile: (hash: string) => invoke<void>("open_file", { hash }),
+  revealFile: (hash: string) => invoke<void>("reveal_file", { hash }),
 };
 
 /** Turns backend error text into something to show the user, in Turkish. */
@@ -304,6 +338,10 @@ export function describeError(e: unknown): string {
     ["you're not in that room", "Bu odanın üyesi değilsin."],
     ["the room is full", "Oda dolu: aynı anda en fazla 10 kişi konuşabilir."],
     ["leave the call you're in first", "Önce şu anki görüşmeden çık."],
+    ["file is too large", "Dosya çok büyük: en fazla 2 GB gönderebilirsin."],
+    ["that file has no usable name", "Bu dosyanın adı okunamadı."],
+    ["that file isn't here yet", "Dosya henüz inmedi."],
+    ["no such file", "Bu dosya artık sohbette yok."],
   ];
   return known.find(([needle]) => text.includes(needle))?.[1] ?? text;
 }

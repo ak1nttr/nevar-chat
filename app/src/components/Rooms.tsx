@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, AppState, describeError, Room, RoomLine, RoomMember } from "../api";
 import { Rolling } from "./Bits";
 import { Icon } from "./Icon";
+import { MediaList, useDropFiles } from "./Files";
 import { Composer, MessageList } from "./Messages";
 import { TopBar } from "./Mark";
 import { Group, Switch } from "./SettingsPage";
@@ -80,9 +81,9 @@ export function RoomList({ state, run, onOpen, onNew }: ListProps) {
                     className="row-btn"
                     onClick={() => enterRoom(state, r, run)}
                     disabled={state.call?.phase === "incoming"}
-                    title={state.call ? "Görüşmeden çıkıp odaya geç" : `${r.name} odasına gir`}
+                    title={state.call ? "Görüşmeden çıkıp odanın sesine geç" : `${r.name} odasının sesine gir`}
                   >
-                    {state.call ? "geç" : "gir"}
+                    {state.call ? "sese geç" : "sese gir"}
                   </button>
                 )}
               </li>
@@ -199,6 +200,53 @@ interface PageProps {
 
 const ROLE_NOTE: Record<string, string> = { owner: "kurucu", moderator: "moderatör" };
 
+/** A room's chat, wherever it's shown: its own page, or under a call in its voice. */
+export function RoomChatPanel({ room, toast }: { room: Room; toast: (text: string) => void }) {
+  const lines = useRoomLines(room);
+  const dropping = useDropFiles({ room: room.id }, toast);
+
+  useEffect(() => {
+    if (room.unread > 0) api.markRoomRead(room.id).catch(() => {});
+  }, [room.unread, room.id]);
+
+  return (
+    <div className="chat-panel">
+      <MessageList
+        lines={lines}
+        toast={toast}
+        empty="Henüz mesaj yok. Yazdıkların odadaki herkese gider; o an kapalı olanlar açınca alır."
+      />
+      <Composer
+        onSend={(text) =>
+          api.sendRoomMessage(room.id, text).catch((e) => {
+            toast(describeError(e));
+            throw e;
+          })
+        }
+        placeholder={`${room.name} odasına yaz`}
+        target={{ room: room.id }}
+        toast={toast}
+      />
+      {dropping && <div className="drop-hint">Bırak, odaya gönderilsin</div>}
+    </div>
+  );
+}
+
+/** A room's chat lines, refetched whenever the room changes (a new message moves its unread count). */
+function useRoomLines(room: Room): RoomLine[] {
+  const [lines, setLines] = useState<RoomLine[]>([]);
+  useEffect(() => {
+    api.getRoomMessages(room.id).then(setLines).catch(() => {});
+  }, [room]);
+  return lines;
+}
+
+/** Everything shared in a room's chat. */
+function RoomMedia({ room, run }: { room: Room; run: Run }) {
+  const lines = useRoomLines(room);
+  const items = lines.flatMap((l) => (l.file ? [{ file: l.file, author: l.author, atMs: l.atMs }] : []));
+  return <MediaList items={items} run={run} />;
+}
 
 interface ChannelProps {
   state: AppState;
@@ -208,22 +256,14 @@ interface ChannelProps {
   toast: (text: string) => void;
 }
 
-/** A room is a channel: its chat, who's talking in it, and a way into its voice. */
+type RoomTab = "chat" | "members" | "media";
+
+/** A room is a channel: who's talking in it and a way into its voice, then its chat or its members. */
 export function RoomPage({ state, id, onBack, onSettings, toast }: ChannelProps) {
   const room = state.rooms.find((r) => r.id === id);
-  const [lines, setLines] = useState<RoomLine[]>([]);
+  const [tab, setTab] = useState<RoomTab>(firstRoomTab());
   const run: Run = (p) => p.catch((e) => toast(describeError(e)));
   useEscape(onBack);
-
-  // The state is refetched on every backend change, including a new message.
-  useEffect(() => {
-    api.getRoomMessages(id).then(setLines).catch(() => {});
-  }, [state, id]);
-
-  const unread = room?.unread ?? 0;
-  useEffect(() => {
-    if (unread > 0) api.markRoomRead(id).catch(() => {});
-  }, [unread, id]);
 
   // Gone: we left, were removed, or it was deleted.
   useEffect(() => {
@@ -233,21 +273,6 @@ export function RoomPage({ state, id, onBack, onSettings, toast }: ChannelProps)
 
   const mine = state.call?.room === room.id;
   const here = room.members.filter((m) => m.here);
-  const manages = room.role === "owner" || room.role === "moderator";
-
-  const welcome =
-    room.welcome || manages ? (
-      <div className="welcome glass">
-        <p className="welcome-label">karşılama</p>
-        {room.welcome ? (
-          <p className="welcome-text">{room.welcome}</p>
-        ) : (
-          <button className="link" onClick={onSettings}>
-            Odaya girenlere bir karşılama yazısı yaz
-          </button>
-        )}
-      </div>
-    ) : undefined;
 
   return (
     <main className="screen chat room-channel">
@@ -267,7 +292,7 @@ export function RoomPage({ state, id, onBack, onSettings, toast }: ChannelProps)
           <span className={here.length > 0 ? "dot live" : "dot"} />
           <span className="voice-who">
             {here.length === 0
-              ? `seste kimse yok · ${room.members.length} üye`
+              ? "seste kimse yok"
               : `seste: ${here.map((m) => (m.id === state.me.id ? "sen" : m.name.split(" ")[0])).join(", ")}`}
           </span>
           {mine ? (
@@ -279,40 +304,114 @@ export function RoomPage({ state, id, onBack, onSettings, toast }: ChannelProps)
               className="row-btn live"
               onClick={() => enterRoom(state, room, run)}
               disabled={state.call?.phase === "incoming"}
-              title={state.call ? "Görüşmeden çıkıp odanın sesine geç" : "Odanın sesine katıl"}
+              title={state.call ? "Görüşmeden çıkıp odanın sesine geç" : "Odanın sesine gir"}
             >
-              {state.call ? "sese geç" : "sese katıl"}
+              {state.call ? "sese geç" : "sese gir"}
             </button>
           )}
         </div>
+        <nav className="segmented room-tabs" role="tablist" aria-label="Oda">
+          <button role="tab" aria-selected={tab === "chat"} className={tab === "chat" ? "selected" : ""} onClick={() => setTab("chat")}>
+            Sohbet
+          </button>
+          <button
+            role="tab"
+            aria-selected={tab === "members"}
+            className={tab === "members" ? "selected" : ""}
+            onClick={() => setTab("members")}
+          >
+            Üyeler · {room.members.length}
+          </button>
+          <button role="tab" aria-selected={tab === "media"} className={tab === "media" ? "selected" : ""} onClick={() => setTab("media")}>
+            Medya
+          </button>
+        </nav>
       </div>
 
-      <MessageList
-        lines={lines}
-        header={welcome}
-        empty="Henüz mesaj yok. Yazdıkların odadaki herkese gider; o an kapalı olanlar açınca alır."
-      />
-
-      <Composer
-        onSend={(text) =>
-          api.sendRoomMessage(room.id, text).catch((e) => {
-            toast(describeError(e));
-            throw e;
-          })
-        }
-        placeholder={`${room.name} odasına yaz`}
-      />
+      {tab === "chat" ? (
+        <RoomChatPanel room={room} toast={toast} />
+      ) : tab === "members" ? (
+        <div className="room-members">
+          <RoomMembers state={state} room={room} run={run} />
+        </div>
+      ) : (
+        <div className="room-members">
+          <RoomMedia room={room} run={run} />
+        </div>
+      )}
     </main>
   );
 }
 
-/** A room's settings: members, inviting and removing, the welcome, notifications, leaving. */
+/** Everyone in the room and who's invited; whoever manages it invites and removes people here. */
+function RoomMembers({ state, room, run }: { state: AppState; room: Room; run: Run }) {
+  const [inviting, setInviting] = useState(false);
+  const owner = room.role === "owner";
+  const manages = owner || room.role === "moderator";
+  const taken = new Set([...room.members, ...room.invited].map((m) => m.id));
+  const candidates = state.contacts.filter((c) => c.state === "friend" && !taken.has(c.id));
+
+  return (
+    <>
+      <ul className="friends glass">
+        {room.members.map((m) => (
+          <MemberRow key={m.id} room={room} member={m} me={state.me.id} owner={owner} manages={manages} run={run} />
+        ))}
+        {room.invited.map((m) => (
+          <li className="row offline" key={m.id}>
+            <span className="dot" />
+            <span className="row-name">{m.name}</span>
+            {manages && (
+              <button
+                className="icon-btn reveal"
+                title="Daveti geri çek"
+                aria-label={`${m.name} davetini geri çek`}
+                onClick={() => run(api.removeFromRoom(room.id, m.id))}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            )}
+            <span className="row-note">davetli</span>
+          </li>
+        ))}
+      </ul>
+      {manages &&
+        (inviting ? (
+          <div className="invite-list glass">
+            {candidates.length === 0 ? (
+              <p className="picker-empty">Davet edilecek başka arkadaşın yok.</p>
+            ) : (
+              candidates.map((c) => (
+                <button
+                  key={c.id}
+                  className="picker-row"
+                  onClick={() => {
+                    run(api.inviteToRoom(room.id, c.id));
+                    if (candidates.length === 1) setInviting(false);
+                  }}
+                >
+                  <span className={c.online ? "dot online" : "dot"} />
+                  <span className="picker-name">{c.name}</span>
+                  <span className="picker-action">Davet et</span>
+                </button>
+              ))
+            )}
+          </div>
+        ) : (
+          <button className="btn ghost invite-btn" onClick={() => setInviting(true)}>
+            <Icon name="userPlus" size={16} />
+            Arkadaş davet et
+          </button>
+        ))}
+    </>
+  );
+}
+
+/** A room's settings: its name, notifications, and leaving or deleting it. */
 export function RoomSettingsPage({ state, id, onBack, toast }: PageProps) {
   const room = state.rooms.find((r) => r.id === id);
   const [renaming, setRenaming] = useState<string | null>(null);
-  const [inviting, setInviting] = useState(false);
   const [confirm, setConfirm] = useState<"leave" | "delete" | null>(null);
-  const [welcome, setWelcome] = useState<string | null>(null);
   const run: Run = (p) => p.catch((e) => toast(describeError(e)));
   useEscape(onBack);
 
@@ -323,10 +422,7 @@ export function RoomSettingsPage({ state, id, onBack, toast }: PageProps) {
   if (!room) return null;
 
   const owner = room.role === "owner";
-  const manages = owner || room.role === "moderator";
   const here = room.members.filter((m) => m.here).length;
-  const taken = new Set([...room.members, ...room.invited].map((m) => m.id));
-  const candidates = state.contacts.filter((c) => c.state === "friend" && !taken.has(c.id));
 
   const saveName = () => {
     if (renaming != null && renaming.trim() && renaming.trim() !== room.name) run(api.renameRoom(room.id, renaming));
@@ -343,12 +439,7 @@ export function RoomSettingsPage({ state, id, onBack, toast }: PageProps) {
         </button>
         <p className="kicker room-kicker">
           <span className={here > 0 ? "dot live" : "dot"} />
-          oda · <Rolling className="num" text={String(room.members.length)} /> üye
-          {here > 0 && (
-            <>
-              {" "}· <Rolling className="num" text={String(here)} /> içeride
-            </>
-          )}
+          oda ayarları · <Rolling className="num" text={String(room.members.length)} /> üye
         </p>
         {renaming != null ? (
           <input
@@ -373,93 +464,12 @@ export function RoomSettingsPage({ state, id, onBack, toast }: PageProps) {
         ) : (
           <h1 className="title room-title">{room.name}</h1>
         )}
-
-        <Group label="Üyeler">
-          <ul className="friends glass">
-            {room.members.map((m) => (
-              <MemberRow key={m.id} room={room} member={m} me={state.me.id} owner={owner} manages={manages} run={run} />
-            ))}
-            {room.invited.map((m) => (
-              <li className="row offline" key={m.id}>
-                <span className="dot" />
-                <span className="row-name">{m.name}</span>
-                {manages && (
-                  <button
-                    className="icon-btn reveal"
-                    title="Daveti geri çek"
-                    aria-label={`${m.name} davetini geri çek`}
-                    onClick={() => run(api.removeFromRoom(room.id, m.id))}
-                  >
-                    <Icon name="close" size={14} />
-                  </button>
-                )}
-                <span className="row-note">davetli</span>
-              </li>
-            ))}
-          </ul>
-          {manages &&
-            (inviting ? (
-              <div className="invite-list glass">
-                {candidates.length === 0 ? (
-                  <p className="picker-empty">Davet edilecek başka arkadaşın yok.</p>
-                ) : (
-                  candidates.map((c) => (
-                    <button
-                      key={c.id}
-                      className="picker-row"
-                      onClick={() => {
-                        run(api.inviteToRoom(room.id, c.id));
-                        if (candidates.length === 1) setInviting(false);
-                      }}
-                    >
-                      <span className={c.online ? "dot online" : "dot"} />
-                      <span className="picker-name">{c.name}</span>
-                      <span className="picker-action">Davet et</span>
-                    </button>
-                  ))
-                )}
-              </div>
-            ) : (
-              <button className="btn ghost invite-btn" onClick={() => setInviting(true)}>
-                <Icon name="userPlus" size={16} />
-                Arkadaş davet et
-              </button>
-            ))}
-        </Group>
-
-        {manages && (
-          <Group label="Karşılama">
-            <textarea
-              className="input welcome-input"
-              rows={4}
-              maxLength={600}
-              value={welcome ?? room.welcome}
-              placeholder="Odaya girenler sohbetin en üstünde bunu görür. Kurallar, oyun saatleri, ne istersen."
-              onChange={(e) => setWelcome(e.target.value)}
-            />
-            {welcome != null && welcome !== room.welcome && (
-              <div className="callout-actions">
-                <button
-                  className="btn primary"
-                  onClick={() => {
-                    run(api.setWelcome(room.id, welcome));
-                    setWelcome(null);
-                  }}
-                >
-                  Kaydet
-                </button>
-                <button className="btn ghost" onClick={() => setWelcome(null)}>
-                  Vazgeç
-                </button>
-              </div>
-            )}
-          </Group>
-        )}
+        {owner && renaming == null && <p className="hint">Adını değiştirmek için üstüne tıkla.</p>}
 
         <Group label="Bildirim">
           <Switch
             label="Biri girince haber ver"
-            hint="Sen odada değilken biri girerse Windows bildirimi gelir."
+            hint="Sen odada değilken biri sese girerse Windows bildirimi gelir."
             checked={room.notify}
             onChange={(on) => run(api.setRoomNotify(room.id, on))}
           />
@@ -563,6 +573,12 @@ function MemberRow({ room, member: m, me, owner, manages, run }: MemberRowProps)
       )}
     </li>
   );
+}
+
+/** `?scene=room-members` and `?scene=room-media` open those tabs (used by the dev mock). */
+function firstRoomTab(): RoomTab {
+  const scene = new URLSearchParams(location.search).get("scene");
+  return scene === "room-members" ? "members" : scene === "room-media" ? "media" : "chat";
 }
 
 function useEscape(onEscape: () => void) {

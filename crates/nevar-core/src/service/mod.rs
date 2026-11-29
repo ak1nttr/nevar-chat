@@ -19,7 +19,7 @@ pub mod control;
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, RandomState},
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{
         Arc, Mutex,
@@ -34,11 +34,15 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream, Side},
 };
 use serde::Serialize;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinHandle,
+};
 use tracing::{debug, info, warn};
 
 use crate::{
     EndpointId, Node,
+    files::{self, Attachment, FileHash, FileKind, Files},
     audio::device::{self, DeviceList},
     chat::{self, History, HistoryStore, Message},
     identity,
@@ -173,8 +177,6 @@ pub struct RoomView {
     pub invited: Vec<RoomMemberView>,
     /// We get a notification when someone goes in.
     pub notify: bool,
-    /// What everyone sees at the top of the chat; empty for none.
-    pub welcome: String,
     /// Chat messages not read yet.
     pub unread: u32,
 }
@@ -193,6 +195,7 @@ pub struct RoomLineView {
     pub author: String,
     pub text: String,
     pub at_ms: u64,
+    pub file: Option<FileView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +219,43 @@ pub struct MessageView {
     pub from_me: bool,
     pub text: String,
     pub at_ms: u64,
+    pub file: Option<FileView>,
+}
+
+/// A file in a message, and how far along getting it is.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileView {
+    /// Names the file for downloading, opening and showing it.
+    pub hash: String,
+    pub name: String,
+    pub size: u64,
+    pub kind: FileKind,
+    /// Small JPEG, base64, for images.
+    pub preview: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// "ready", "downloading", "failed" (nobody online had it) or "missing" (not fetched yet).
+    pub state: &'static str,
+    /// Bytes we have so far.
+    pub done: u64,
+    /// On disk, once it's here.
+    pub path: Option<String>,
+}
+
+/// Where a file to share comes from.
+pub enum FileSource {
+    Path(PathBuf),
+    /// Pasted in, such as a screenshot.
+    Bytes { name: String, bytes: Vec<u8> },
+}
+
+/// A file on its way to us.
+#[derive(Debug, Clone)]
+struct Download {
+    done: u64,
+    /// Nobody we could reach had it; the user can try again.
+    failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -451,7 +491,8 @@ struct Peer {
     /// The call or room they told us they're in.
     call: Option<CallId>,
     tx: mpsc::UnboundedSender<Control>,
-    tasks: [JoinHandle<()>; 2],
+    /// Writing and reading control messages, and handing out files.
+    tasks: [JoinHandle<()>; 3],
 }
 
 impl Drop for Peer {
@@ -489,6 +530,10 @@ struct Inner {
     history_store: HistoryStore,
     /// Taken on its own, never together with another lock.
     history: Mutex<History>,
+    files: Arc<Files>,
+    downloads: Mutex<HashMap<FileHash, Download>>,
+    /// Two files at a time, so a pile of pictures doesn't choke a call.
+    download_slots: Semaphore,
     room_chat_store: RoomChatStore,
     /// Taken on its own, never together with another lock.
     room_chats: Mutex<RoomChats>,
@@ -544,6 +589,7 @@ impl Service {
             warn!("message history unreadable, starting fresh: {e:#}");
             History::default()
         });
+        let files = Arc::new(Files::open(&data_dir.join("files"))?);
         let room_chat_store = RoomChatStore::new(data_dir);
         let room_chats = room_chat_store.load().unwrap_or_else(|e| {
             warn!("room messages unreadable, starting fresh: {e:#}");
@@ -564,6 +610,9 @@ impl Service {
             guests: Mutex::default(),
             history_store,
             history: Mutex::new(history),
+            files,
+            downloads: Mutex::default(),
+            download_slots: Semaphore::new(2),
             room_chat_store,
             room_chats: Mutex::new(room_chats),
             mic_test: Mutex::new(None),
@@ -671,7 +720,6 @@ impl Service {
                     members,
                     invited,
                     notify: stored.rooms.notify.contains(&r.id),
-                    welcome: r.welcome.clone(),
                     unread: room_unread.get(&r.id).copied().unwrap_or(0),
                 }
             })
@@ -1153,21 +1201,25 @@ impl Service {
         }
         let id = new_call_id();
         self.send(to, Control::Chat { id, text: text.clone() });
-        let message = Message { id, from_me: true, text, at_ms: unix_ms(SystemTime::now()) };
+        let message = Message { id, from_me: true, text, at_ms: unix_ms(SystemTime::now()), file: None };
         self.update_history(|h| h.push(*to, message));
         Ok(())
     }
 
     /// Our messages with `with`, oldest first.
     pub fn messages(&self, with: &EndpointId) -> Vec<MessageView> {
-        let history = self.0.history.lock().unwrap();
-        let Some(chat) = history.chats.get(with) else { return Vec::new() };
-        chat.messages
-            .iter()
+        let messages: Vec<Message> = {
+            let history = self.0.history.lock().unwrap();
+            let Some(chat) = history.chats.get(with) else { return Vec::new() };
+            chat.messages.iter().cloned().collect()
+        };
+        messages
+            .into_iter()
             .map(|m| MessageView {
                 key: format!("{}{}", if m.from_me { "m" } else { "t" }, m.id),
                 from_me: m.from_me,
-                text: m.text.clone(),
+                file: m.file.as_ref().map(|f| self.file_view(f)),
+                text: m.text,
                 at_ms: m.at_ms,
             })
             .collect()
@@ -1178,19 +1230,33 @@ impl Service {
         self.update_history(|h| h.mark_read(with));
     }
 
-    fn on_chat(&self, from: EndpointId, id: u64, text: String) {
+    fn on_chat(&self, from: EndpointId, id: u64, text: String, file: Option<Attachment>) {
         if self.contact_state(&from) != Some(ContactState::Friend) {
             return;
         }
-        let Some(text) = chat::clean_text(&text) else { return };
-        let message = Message { id, from_me: false, text: text.clone(), at_ms: unix_ms(SystemTime::now()) };
+        if file.as_ref().is_some_and(|f| !f.is_sane()) {
+            return;
+        }
+        let text = match (chat::clean_text(&text), &file) {
+            (Some(text), _) => text,
+            (None, Some(_)) => String::new(),
+            (None, None) => return,
+        };
+        if let Some(file) = &file {
+            self.maybe_fetch(file, vec![from]);
+        }
+        let shown = match &file {
+            Some(f) if text.is_empty() => f.name.clone(),
+            _ => text.clone(),
+        };
+        let message = Message { id, from_me: false, text, at_ms: unix_ms(SystemTime::now()), file };
         let mut is_new = false;
         self.update_history(|h| {
             is_new = h.push(from, message);
             is_new
         });
         if is_new {
-            self.notice(Notice::Message { from: from.to_string(), name: self.display_name(&from), text });
+            self.notice(Notice::Message { from: from.to_string(), name: self.display_name(&from), text: shown });
         }
     }
 
@@ -1518,15 +1584,19 @@ impl Service {
             bail!("you're not in that room");
         }
         let Some(text) = chat::clean_text(text) else { bail!("message is empty") };
+        self.write_in_room(room, text, None);
+        Ok(())
+    }
+
+    fn write_in_room(&self, room: RoomId, text: String, file: Option<Attachment>) {
         let mut message = None;
         self.update_room_chats(|c| {
-            message = Some(c.write(&self.0.key, room, unix_ms(SystemTime::now()), text));
+            message = Some(c.write(&self.0.key, room, unix_ms(SystemTime::now()), text, file));
             true
         });
         if let Some(message) = message {
             self.spread_room_messages(room, vec![message], None);
         }
-        Ok(())
     }
 
     /// A room's chat, oldest first.
@@ -1545,6 +1615,7 @@ impl Service {
                     from_me: m.author == me,
                     author_id: m.author.to_string(),
                     author: if m.author == me { "Sen".into() } else { self.display_name(&m.author) },
+                    file: m.file.as_ref().map(|f| self.file_view(f)),
                     text: m.text,
                     at_ms: m.at_ms,
                 },
@@ -1562,6 +1633,7 @@ impl Service {
                         author: if who == me { "Sen".into() } else { self.display_name(&who) },
                         text: String::new(),
                         at_ms,
+                        file: None,
                     }
                 }
             })
@@ -1571,11 +1643,6 @@ impl Service {
     /// The room's chat is open: nothing in it is unread anymore.
     pub fn mark_room_read(&self, room: RoomId) {
         self.update_room_chats(|c| c.mark_read(room));
-    }
-
-    /// As owner or moderator: the text at the top of the room's chat. Empty takes it down.
-    pub fn set_welcome(&self, room: RoomId, text: &str) -> Result<()> {
-        self.change_room(room, Change::Welcome { text: rooms::clean_welcome(text) })
     }
 
     /// Asks a roommate for whatever they have of our shared rooms' chats that we don't.
@@ -1621,8 +1688,11 @@ impl Service {
             if !state.is_member(&message.author) || !message.is_authentic() {
                 continue;
             }
-            let Some(text) = chat::clean_text(&message.text) else { continue };
-            if text != message.text {
+            if message.file.as_ref().is_some_and(|f| !f.is_sane()) {
+                continue;
+            }
+            let text = chat::clean_text(&message.text).unwrap_or_default();
+            if text != message.text || (text.is_empty() && message.file.is_none()) {
                 continue;
             }
             message.text = text;
@@ -1643,6 +1713,16 @@ impl Service {
         if added.is_empty() {
             return;
         }
+        for m in &added {
+            if let Some(file) = &m.file {
+                let mut sources = vec![m.author, from];
+                if let Some(state) = states.get(&m.room).and_then(|s| s.as_ref()) {
+                    sources.extend(state.members.keys().filter(|id| **id != me && **id != m.author && **id != from));
+                }
+                sources.dedup();
+                self.maybe_fetch(file, sources);
+            }
+        }
         // Tell the user about what was just said, not a backlog that came in on connecting.
         let now = unix_ms(SystemTime::now());
         let recent: Vec<&RoomMessage> =
@@ -1653,7 +1733,10 @@ impl Service {
                 room: m.room.to_string(),
                 name,
                 who: self.display_name(&m.author),
-                text: m.text.clone(),
+                text: match &m.file {
+                    Some(f) if m.text.is_empty() => f.name.clone(),
+                    _ => m.text.clone(),
+                },
             });
         }
         // Pass them on to anyone in the room the sender might not reach.
@@ -1730,6 +1813,201 @@ impl Service {
                 _ => false,
             })
             .is_none_or(|o| matches!(o.change, Change::Leave))
+    }
+
+    // ----- files -----
+
+    /// Copies a file into our shared folder and describes it for a message. Hashing a
+    /// big file takes a moment, so it runs off the async threads.
+    async fn import_file(&self, source: FileSource) -> Result<Attachment> {
+        let files = self.0.files.clone();
+        tokio::task::spawn_blocking(move || match source {
+            FileSource::Path(path) => files.import(&path),
+            FileSource::Bytes { name, bytes } => files.import_bytes(&name, &bytes),
+        })
+        .await?
+    }
+
+    /// Sends a file to a friend, with an optional line of text.
+    pub async fn send_file(&self, to: &EndpointId, source: FileSource, text: &str) -> Result<()> {
+        if self.contact_state(to) != Some(ContactState::Friend) {
+            bail!("you can only message friends");
+        }
+        if !self.0.peers.lock().unwrap().contains_key(to) {
+            bail!("{} is offline", self.display_name(to));
+        }
+        let file = self.import_file(source).await?;
+        let text = chat::clean_text(text).unwrap_or_default();
+        let id = new_call_id();
+        self.send(to, Control::ChatFile { id, text: text.clone(), file: file.clone() });
+        let message = Message { id, from_me: true, text, at_ms: unix_ms(SystemTime::now()), file: Some(file) };
+        self.update_history(|h| h.push(*to, message));
+        Ok(())
+    }
+
+    /// Shares a file in a room's chat, with an optional line of text.
+    pub async fn send_room_file(&self, room: RoomId, source: FileSource, text: &str) -> Result<()> {
+        let me = self.0.node.id();
+        if !self.room_state(room).is_some_and(|r| r.is_member(&me)) {
+            bail!("you're not in that room");
+        }
+        let file = self.import_file(source).await?;
+        self.write_in_room(room, chat::clean_text(text).unwrap_or_default(), Some(file));
+        Ok(())
+    }
+
+    /// Fetches a file someone shared, from whoever might have it.
+    pub fn download_file(&self, hash: &FileHash) -> Result<()> {
+        let Some((file, sources)) = self.find_file(hash) else { bail!("no such file") };
+        self.fetch_file(file, sources);
+        Ok(())
+    }
+
+    /// Where a file we have is, to open it or show it in Explorer.
+    pub fn file_path(&self, hash: &FileHash) -> Option<PathBuf> {
+        self.0.files.path_of(hash)
+    }
+
+    /// The folder all shared files live in.
+    pub fn files_dir(&self) -> PathBuf {
+        self.0.files.dir().to_path_buf()
+    }
+
+    /// The message that carries `hash`, and who might have the file: whoever sent it first,
+    /// then everyone else who could.
+    fn find_file(&self, hash: &FileHash) -> Option<(Attachment, Vec<EndpointId>)> {
+        let me = self.0.node.id();
+        let in_room = {
+            let chats = self.0.room_chats.lock().unwrap();
+            chats.rooms.iter().find_map(|(room, chat)| {
+                chat.lines.iter().find_map(|l| match l {
+                    Line::Message(m) if m.file.as_ref().is_some_and(|f| f.hash == *hash) => {
+                        Some((*room, m.author, m.file.clone().expect("checked")))
+                    }
+                    _ => None,
+                })
+            })
+        };
+        if let Some((room, author, file)) = in_room {
+            let mut sources = vec![author];
+            if let Some(state) = self.room_state(room) {
+                sources.extend(state.members.keys().filter(|id| **id != author && **id != me));
+            }
+            return Some((file, sources));
+        }
+        let history = self.0.history.lock().unwrap();
+        history.chats.iter().find_map(|(with, chat)| {
+            chat.messages
+                .iter()
+                .find_map(|m| m.file.as_ref().filter(|f| f.hash == *hash))
+                .map(|f| (f.clone(), vec![*with]))
+        })
+    }
+
+    /// Starts fetching a file unless we have it or it's already on its way. Tries each
+    /// source that's connected in turn, carrying on from what the last one sent.
+    fn fetch_file(&self, file: Attachment, sources: Vec<EndpointId>) {
+        if self.0.files.has(&file.hash) {
+            return;
+        }
+        {
+            let mut downloads = self.0.downloads.lock().unwrap();
+            if downloads.get(&file.hash).is_some_and(|d| !d.failed) {
+                return;
+            }
+            let done = self.0.files.partial_len(&file.hash);
+            downloads.insert(file.hash, Download { done, failed: false });
+        }
+        self.changed();
+        let service = self.clone();
+        self.0.rt.spawn(async move {
+            let _turn = service.0.download_slots.acquire().await;
+            let hash = file.hash;
+            let mut got = false;
+            for source in sources {
+                let Some(conn) = service.0.peers.lock().unwrap().get(&source).map(|p| p.conn.clone()) else { continue };
+                let last_shown = Mutex::new(Instant::now());
+                let progress = |done: u64| {
+                    if let Some(d) = service.0.downloads.lock().unwrap().get_mut(&hash) {
+                        d.done = done;
+                    }
+                    // A redraw a few times a second is plenty.
+                    let mut last = last_shown.lock().unwrap();
+                    if last.elapsed() >= Duration::from_millis(250) {
+                        *last = Instant::now();
+                        service.changed();
+                    }
+                };
+                let result = async {
+                    let (send, recv) = conn.open_bi().await?;
+                    service.0.files.fetch(send, recv, &file, progress).await
+                }
+                .await;
+                match result {
+                    Ok(true) => {
+                        got = true;
+                        break;
+                    }
+                    Ok(false) => debug!(peer = %source.fmt_short(), "they don't have the file"),
+                    Err(e) => debug!(peer = %source.fmt_short(), "fetching a file failed: {e:#}"),
+                }
+            }
+            {
+                let mut downloads = service.0.downloads.lock().unwrap();
+                if got {
+                    downloads.remove(&hash);
+                } else if let Some(d) = downloads.get_mut(&hash) {
+                    d.failed = true;
+                }
+            }
+            if !got {
+                warn!(file = %file.name, "nobody online had the file");
+            }
+            service.changed();
+        });
+    }
+
+    /// Fetches a file that just turned up in a message, if it's the kind that comes by itself.
+    fn maybe_fetch(&self, file: &Attachment, sources: Vec<EndpointId>) {
+        if file.kind.auto(file.size) {
+            self.fetch_file(file.clone(), sources);
+        }
+    }
+
+    /// How a file looks in a chat right now.
+    fn file_view(&self, file: &Attachment) -> FileView {
+        let path = self.0.files.path_of(&file.hash);
+        let download = self.0.downloads.lock().unwrap().get(&file.hash).cloned();
+        let (state, done) = match (&path, download) {
+            (Some(_), _) => ("ready", file.size),
+            (None, Some(d)) if d.failed => ("failed", d.done),
+            (None, Some(d)) => ("downloading", d.done),
+            (None, None) => ("missing", 0),
+        };
+        FileView {
+            hash: files::hex(&file.hash),
+            name: file.name.clone(),
+            size: file.size,
+            kind: file.kind,
+            preview: file.preview.clone(),
+            width: file.dims.map(|d| d.0),
+            height: file.dims.map(|d| d.1),
+            state,
+            done,
+            path: path.map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Hands files to peers who ask, on every stream they open after the control stream.
+    async fn serve_files(self, conn: Connection) {
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            let files = self.0.files.clone();
+            self.0.rt.spawn(async move {
+                if let Err(e) = files.serve(send, recv).await {
+                    debug!("serving a file stopped: {e:#}");
+                }
+            });
+        }
     }
 
     // ----- calls -----
@@ -2340,7 +2618,8 @@ impl Service {
             | Control::Chat { .. }
             | Control::Rooms { .. }
             | Control::RoomSync { .. }
-            | Control::RoomMessages { .. } => {
+            | Control::RoomMessages { .. }
+            | Control::ChatFile { .. } => {
                 unreachable!("handled by on_message")
             }
         }
@@ -2434,7 +2713,8 @@ impl Service {
             }
             let writer = self.0.rt.spawn(write_loop(send, rx));
             let reader = self.0.rt.spawn(self.clone().read_loop(peer, conn.stable_id(), recv));
-            peers.insert(peer, Peer { conn: conn.clone(), call: None, tx, tasks: [writer, reader] });
+            let server = self.0.rt.spawn(self.clone().serve_files(conn.clone()));
+            peers.insert(peer, Peer { conn: conn.clone(), call: None, tx, tasks: [writer, reader, server] });
         }
         info!(peer = %peer.fmt_short(), "connected");
         self.0.outdated.lock().unwrap().remove(&peer);
@@ -2526,7 +2806,8 @@ impl Service {
                 }
                 self.changed();
             }
-            Control::Chat { id, text } => self.on_chat(from, id, text),
+            Control::Chat { id, text } => self.on_chat(from, id, text, None),
+            Control::ChatFile { id, text, file } => self.on_chat(from, id, text, Some(file)),
             Control::Rooms { ops } => self.on_room_ops(from, ops),
             Control::RoomSync { room, have } => self.on_room_sync(from, room, have),
             Control::RoomMessages { messages } => self.on_room_messages(from, messages),

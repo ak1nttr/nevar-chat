@@ -1,6 +1,8 @@
 // The message list and the box to write in, shared by chats with a friend and room chats.
 
 import { useLayoutEffect, useRef, useState } from "react";
+import { api, ChatTarget, describeError, FileView } from "../api";
+import { FileBlock, pasteHandler, Viewer } from "./Files";
 import { Icon } from "./Icon";
 
 /** Must match the core's limit. */
@@ -17,10 +19,13 @@ export interface ChatLine {
   authorId: string;
   text: string;
   atMs: number;
+  file?: FileView | null;
 }
 
 interface ListProps {
   lines: ChatLine[];
+  /** For opening and fetching files; reports failures. */
+  toast: (text: string) => void;
   /** Shown above everything, e.g. a room's welcome. */
   header?: React.ReactNode;
   /** Shown when there are no lines. */
@@ -28,8 +33,10 @@ interface ListProps {
 }
 
 /** Day labels, one name line per run of messages, and a hairline wherever the speaker changes. */
-export function MessageList({ lines, header, empty }: ListProps) {
+export function MessageList({ lines, header, empty, toast }: ListProps) {
   const list = useRef<HTMLDivElement>(null);
+  const [viewing, setViewing] = useState<FileView | null>(null);
+  const run = (p: Promise<unknown>) => p.catch((e) => toast(describeError(e)));
 
   // Keep the newest line in view.
   useLayoutEffect(() => {
@@ -72,11 +79,19 @@ export function MessageList({ lines, header, empty }: ListProps) {
                     <span className="msg-time">{timeLabel(m.atMs)}</span>
                   </p>
                 )}
-                <p className="msg-text">{m.text}</p>
+                {m.text && <p className="msg-text">{m.text}</p>}
+                {m.file && <FileBlock file={m.file} run={run} onView={setViewing} />}
               </div>
             </div>
           );
         })
+      )}
+      {viewing && (
+        <Viewer
+          file={lines.find((l) => l.file?.hash === viewing.hash)?.file ?? viewing}
+          run={run}
+          onClose={() => setViewing(null)}
+        />
       )}
     </div>
   );
@@ -100,10 +115,14 @@ interface ComposerProps {
   onSend: (text: string) => Promise<void>;
   disabled?: boolean;
   placeholder: string;
+  /** Where files picked, pasted or dropped go. */
+  target: ChatTarget;
+  toast: (text: string) => void;
 }
 
-/** Enter sends, Shift+Enter breaks the line. The text stays if sending fails. */
-export function Composer({ onSend, disabled, placeholder }: ComposerProps) {
+/** Enter sends, Shift+Enter breaks the line. The text stays if sending fails.
+ *  The clip picks files; a pasted picture goes straight out. */
+export function Composer({ onSend, disabled, placeholder, target, toast }: ComposerProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -129,9 +148,25 @@ export function Composer({ onSend, disabled, placeholder }: ComposerProps) {
         send();
       }}
     >
+      <button
+        type="button"
+        className="attach"
+        disabled={disabled}
+        onClick={() =>
+          api
+            .pickFiles()
+            .then((paths) => (paths.length > 0 ? api.sendFiles(target, paths) : undefined))
+            .catch((e) => toast(describeError(e)))
+        }
+        title="Dosya gönder (sürükleyip bırakabilir, Ctrl+V ile yapıştırabilirsin)"
+        aria-label="Dosya gönder"
+      >
+        <Icon name="paperclip" size={18} />
+      </button>
       <textarea
         className="input composer-input"
         value={draft}
+        onPaste={disabled ? undefined : pasteHandler(target, toast)}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.shiftKey) {

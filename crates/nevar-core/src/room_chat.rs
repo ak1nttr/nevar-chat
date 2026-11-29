@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use iroh::{SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::{EndpointId, rooms::RoomId};
+use crate::{EndpointId, files::Attachment, rooms::RoomId};
 
 /// Lines kept per room; older ones are forgotten.
 const KEEP: usize = 1000;
@@ -31,26 +31,33 @@ pub struct RoomMessage {
     pub seq: u64,
     /// Unix milliseconds by the author's clock.
     pub at_ms: u64,
+    /// May be empty when there's a file.
     pub text: String,
+    #[serde(default)]
+    pub file: Option<Attachment>,
     pub signature: Signature,
 }
 
 impl RoomMessage {
-    pub fn new(key: &SecretKey, room: RoomId, seq: u64, at_ms: u64, text: String) -> Self {
+    pub fn new(key: &SecretKey, room: RoomId, seq: u64, at_ms: u64, text: String, file: Option<Attachment>) -> Self {
         let author = key.public();
-        let signature = key.sign(&signed_bytes(room, &author, seq, at_ms, &text));
-        Self { room, author, seq, at_ms, text, signature }
+        let signature = key.sign(&signed_bytes(room, &author, seq, at_ms, &text, file.as_ref()));
+        Self { room, author, seq, at_ms, text, file, signature }
     }
 
     pub fn is_authentic(&self) -> bool {
-        self.author
-            .verify(&signed_bytes(self.room, &self.author, self.seq, self.at_ms, &self.text), &self.signature)
-            .is_ok()
+        let bytes = signed_bytes(self.room, &self.author, self.seq, self.at_ms, &self.text, self.file.as_ref());
+        self.author.verify(&bytes, &self.signature).is_ok()
     }
 }
 
-fn signed_bytes(room: RoomId, author: &EndpointId, seq: u64, at_ms: u64, text: &str) -> Vec<u8> {
-    postcard::to_stdvec(&("nevar-room-message", room, author, seq, at_ms, text)).expect("serializing a message")
+fn signed_bytes(room: RoomId, author: &EndpointId, seq: u64, at_ms: u64, text: &str, file: Option<&Attachment>) -> Vec<u8> {
+    // Messages without a file sign exactly what they did before files existed.
+    match file {
+        None => postcard::to_stdvec(&("nevar-room-message", room, author, seq, at_ms, text)),
+        Some(file) => postcard::to_stdvec(&("nevar-room-message", room, author, seq, at_ms, text, file)),
+    }
+    .expect("serializing a message")
 }
 
 /// Something that happened to the room, shown between messages.
@@ -161,9 +168,9 @@ pub struct RoomChats {
 
 impl RoomChats {
     /// Writes a message of our own.
-    pub fn write(&mut self, key: &SecretKey, room: RoomId, at_ms: u64, text: String) -> RoomMessage {
+    pub fn write(&mut self, key: &SecretKey, room: RoomId, at_ms: u64, text: String, file: Option<Attachment>) -> RoomMessage {
         let chat = self.rooms.entry(room).or_default();
-        let message = RoomMessage::new(key, room, chat.next_seq(&key.public()), at_ms, text);
+        let message = RoomMessage::new(key, room, chat.next_seq(&key.public()), at_ms, text, file);
         chat.insert(message.clone());
         message
     }
@@ -246,7 +253,7 @@ mod tests {
         let mut at_a = RoomChats::default();
         let mut at_b = RoomChats::default();
         for (i, text) in ["selam", "kimse yok mu", "neyse"].into_iter().enumerate() {
-            let m = at_a.write(&a, 7, 100 + i as u64, text.into());
+            let m = at_a.write(&a, 7, 100 + i as u64, text.into(), None);
             if i == 0 {
                 assert!(at_b.receive(m, &b.public()));
             }
@@ -276,9 +283,9 @@ mod tests {
     fn our_own_numbering_survives_a_restart() {
         let a = key(1);
         let mut chats = RoomChats::default();
-        chats.write(&a, 7, 1, "bir".into());
+        chats.write(&a, 7, 1, "bir".into(), None);
         let mut back: RoomChats = serde_json::from_str(&serde_json::to_string(&chats).unwrap()).unwrap();
-        let second = back.write(&a, 7, 2, "iki".into());
+        let second = back.write(&a, 7, 2, "iki".into(), None);
         assert_eq!(second.seq, 2);
         assert_eq!(back.unread(7), 0, "our own messages aren't unread");
     }
@@ -286,11 +293,11 @@ mod tests {
     #[test]
     fn forgery_shows() {
         let (a, b) = (key(1), key(2));
-        let mut m = RoomMessage::new(&a, 7, 1, 5, "ben yazdım".into());
+        let mut m = RoomMessage::new(&a, 7, 1, 5, "ben yazdım".into(), None);
         assert!(m.is_authentic());
         m.text = "ben yazmadım".into();
         assert!(!m.is_authentic());
-        let mut other = RoomMessage::new(&b, 7, 1, 5, "x".into());
+        let mut other = RoomMessage::new(&b, 7, 1, 5, "x".into(), None);
         other.author = a.public();
         assert!(!other.is_authentic());
     }
@@ -299,8 +306,8 @@ mod tests {
     fn happenings_sit_in_time_order() {
         let a = key(1);
         let mut chats = RoomChats::default();
-        chats.write(&a, 7, 10, "önce".into());
-        chats.write(&a, 7, 30, "sonra".into());
+        chats.write(&a, 7, 10, "önce".into(), None);
+        chats.write(&a, 7, 30, "sonra".into(), None);
         chats.happened(7, 20, Happening::Joined { who: key(2).public() });
         assert!(matches!(chats.rooms[&7].lines[1], Line::Happening { at_ms: 20, .. }));
     }

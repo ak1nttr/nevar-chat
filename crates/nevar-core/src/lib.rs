@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod chat;
+pub mod files;
 pub mod identity;
 pub mod node;
 pub mod probe;

@@ -7,6 +7,8 @@ import { Loader, Rolling } from "./Bits";
 import { Icon } from "./Icon";
 import { MusicPicker, MusicStrip, useSharers } from "./Music";
 import { TopBar } from "./Mark";
+import { FriendChatPanel } from "./Chat";
+import { RoomChatPanel } from "./Rooms";
 import { displayLevel, TALKING, VoiceLane } from "./VoiceLane";
 
 /** `?scene=music-pick` opens the music picker right away (used by the dev mock). */
@@ -34,6 +36,8 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
   const adding = popover === "add";
   const setAdding = (on: boolean) => setPopover(on ? "add" : null);
   const sharers = useSharers(stats);
+  // The chat that goes with this call: the room's, or the one friend's in a one-to-one call.
+  const [chatOpen, setChatOpen] = useState(new URLSearchParams(location.search).get("scene") === "room-call-chat");
   const run = (p: Promise<unknown>) => p.catch((e) => toast(describeError(e)));
 
   // Esc closes the add-people picker, else folds the call away like going back.
@@ -71,6 +75,14 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
       ? joinNames(call.members.map((m) => m.name))
       : joinNames(call.ringing.map((m) => m.name));
   const alone = room && call.members.length === 0 && call.ringing.length === 0;
+  const chatRoom = room ? state.rooms.find((r) => r.id === call.room) : undefined;
+  const chatFriend =
+    !room && call.members.length === 1 && call.ringing.length === 0
+      ? state.contacts.find((c) => c.id === call.members[0].id && c.state === "friend")
+      : undefined;
+  const hasChat = active && (chatRoom != null || chatFriend != null);
+  const showChat = hasChat && chatOpen;
+  const chatUnread = chatRoom?.unread ?? chatFriend?.unread ?? 0;
 
   const settings = state.settings;
   const [myNote, myTone]: [string, "on" | "warn" | undefined] = state.muted
@@ -91,7 +103,7 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
   const full = inCall.size + 1 >= MAX_PEOPLE;
 
   return (
-    <main className="screen live">
+    <main className={showChat ? "screen live with-chat" : "screen live"}>
       <TopBar />
 
       <div className="live-body">
@@ -156,6 +168,16 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
           ))}
           <VoiceLane label="Sen" level={myLevel} note={active ? myNote : undefined} noteTone={myTone} />
         </div>
+
+        {showChat && (
+          <section className="call-chat" aria-label="Sohbet">
+            {chatRoom ? (
+              <RoomChatPanel room={chatRoom} toast={toast} />
+            ) : (
+              chatFriend && <FriendChatPanel state={state} id={chatFriend.id} toast={toast} />
+            )}
+          </section>
+        )}
       </div>
 
       <div className="island-wrap">
@@ -221,6 +243,18 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
               >
                 <Icon name="userPlus" />
               </button>
+              {hasChat && (
+                <button
+                  className={chatOpen ? "tool on" : "tool"}
+                  onClick={() => setChatOpen(!chatOpen)}
+                  title={chatOpen ? "Sohbeti gizle" : "Sohbeti göster"}
+                  aria-label={chatUnread > 0 ? `Sohbet, ${chatUnread} okunmamış` : "Sohbet"}
+                  aria-expanded={chatOpen}
+                >
+                  <Icon name="message" />
+                  {!chatOpen && chatUnread > 0 && <span className="tool-badge">{chatUnread > 9 ? "9+" : chatUnread}</span>}
+                </button>
+              )}
               <button
                 className={call.sharing ? "tool sharing" : popover === "music" ? "tool on" : "tool"}
                 onClick={() => setPopover(popover === "music" ? null : "music")}

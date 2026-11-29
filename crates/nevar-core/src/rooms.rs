@@ -44,8 +44,8 @@ pub enum Change {
     Rename { name: String },
     /// From the owner: the room is gone, for everyone.
     Delete,
-    /// From the owner or a moderator: what everyone sees at the top of the room's chat.
-    /// Empty takes it down.
+    /// A welcome text for the top of the chat. No longer offered in the app, but kept
+    /// so room logs from builds that had it still load.
     Welcome { text: String },
 }
 
