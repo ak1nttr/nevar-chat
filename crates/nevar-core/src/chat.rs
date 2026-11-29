@@ -1,8 +1,12 @@
-//! Text messages with friends. They go straight to the friend over the open connection,
-//! so both must be online; each side keeps its own history in one JSON file.
+//! Messages with friends. Each side keeps its own history in one JSON file.
+//!
+//! What you write is numbered 1, 2, 3, ... per friend and stays in your history as
+//! "waiting" until they say they have it. Whenever the two of you connect, each says how
+//! far they've got from the other, and whatever's missing goes out then. So messages to a
+//! friend who's offline go out when they come online, as long as you're online too.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -20,9 +24,13 @@ const KEEP: usize = 500;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Message {
     pub id: u64,
+    /// Our count of our own messages to this friend, or theirs of theirs to us, from 1.
+    /// 0 for messages from before nevar numbered them.
+    #[serde(default)]
+    pub seq: u64,
     pub from_me: bool,
     pub text: String,
-    /// Unix milliseconds, by this PC's clock, when it was sent or arrived.
+    /// Unix milliseconds by the writer's clock, when it was written.
     pub at_ms: u64,
     #[serde(default)]
     pub file: Option<crate::files::Attachment>,
@@ -31,9 +39,29 @@ pub struct Message {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chat {
+    /// Oldest first, by when they were written.
     pub messages: VecDeque<Message>,
     /// Arrived since the chat was last open.
     pub unread: u32,
+    /// The number of our latest message.
+    pub sent: u64,
+    /// They have our messages up to this number.
+    pub delivered: u64,
+    /// We have theirs up to this number...
+    pub received: u64,
+    /// ... and these later ones that came early.
+    pub ahead: BTreeSet<u64>,
+}
+
+impl Chat {
+    /// Puts a message in time order. Mostly it's the newest, so look from the end.
+    fn place(&mut self, message: Message) {
+        let pos = self.messages.iter().rposition(|m| m.at_ms <= message.at_ms).map_or(0, |i| i + 1);
+        self.messages.insert(pos, message);
+        while self.messages.len() > KEEP {
+            self.messages.pop_front();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,7 +71,60 @@ pub struct History {
 }
 
 impl History {
-    /// Adds a message. Returns false for one we already have (the same ID arriving twice).
+    /// Writes a message of ours, numbered, waiting until they have it.
+    pub fn write(&mut self, with: EndpointId, id: u64, text: String, at_ms: u64, file: Option<crate::files::Attachment>) -> Message {
+        let chat = self.chats.entry(with).or_default();
+        chat.sent += 1;
+        let message = Message { id, seq: chat.sent, from_me: true, text, at_ms, file };
+        chat.place(message.clone());
+        message
+    }
+
+    /// Adds one of their messages. Returns false for one we already have.
+    pub fn receive(&mut self, with: EndpointId, message: Message) -> bool {
+        if message.seq == 0 {
+            return self.push(with, message);
+        }
+        let chat = self.chats.entry(with).or_default();
+        if message.seq <= chat.received || !chat.ahead.insert(message.seq) {
+            return false;
+        }
+        while chat.ahead.remove(&(chat.received + 1)) {
+            chat.received += 1;
+        }
+        chat.unread += 1;
+        chat.place(Message { from_me: false, ..message });
+        true
+    }
+
+    /// How far we've got with their messages, to tell them.
+    pub fn received(&self, with: &EndpointId) -> u64 {
+        self.chats.get(with).map_or(0, |c| c.received)
+    }
+
+    /// They have ours up to `upto`. Returns whether that's news.
+    pub fn delivered(&mut self, with: &EndpointId, upto: u64) -> bool {
+        match self.chats.get_mut(with) {
+            Some(chat) if upto > chat.delivered => {
+                chat.delivered = upto.min(chat.sent);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ours they don't have yet, oldest first.
+    pub fn undelivered(&self, with: &EndpointId) -> Vec<Message> {
+        let Some(chat) = self.chats.get(with) else { return Vec::new() };
+        chat.messages.iter().filter(|m| m.from_me && m.seq > chat.delivered).cloned().collect()
+    }
+
+    /// Whether this one of ours hasn't reached them yet.
+    pub fn is_waiting(&self, with: &EndpointId, message: &Message) -> bool {
+        message.from_me && self.chats.get(with).is_some_and(|c| message.seq > c.delivered)
+    }
+
+    /// Adds a message from before numbering. Returns false for one we already have (the same ID twice).
     pub fn push(&mut self, with: EndpointId, message: Message) -> bool {
         let chat = self.chats.entry(with).or_default();
         if chat.messages.iter().rev().take(50).any(|m| m.id == message.id && m.from_me == message.from_me) {
@@ -118,7 +199,7 @@ mod tests {
     }
 
     fn msg(id: u64, from_me: bool) -> Message {
-        Message { id, from_me, text: format!("m{id}"), at_ms: id, file: None }
+        Message { id, seq: 0, from_me, text: format!("m{id}"), at_ms: id, file: None }
     }
 
     #[test]
@@ -131,6 +212,40 @@ mod tests {
         assert!(h.mark_read(&id(1)));
         assert!(!h.mark_read(&id(1)));
         assert_eq!(h.unread(&id(1)), 0);
+    }
+
+    fn theirs(seq: u64, at_ms: u64) -> Message {
+        Message { id: 100 + seq, seq, from_me: false, text: format!("t{seq}"), at_ms, file: None }
+    }
+
+    #[test]
+    fn ours_wait_until_they_say_they_have_them() {
+        let mut h = History::default();
+        let friend = id(1);
+        let one = h.write(friend, 1, "bir".into(), 10, None);
+        h.write(friend, 2, "iki".into(), 20, None);
+        assert_eq!(one.seq, 1);
+        assert_eq!(h.undelivered(&friend).len(), 2);
+        assert!(h.is_waiting(&friend, &one));
+        assert!(h.delivered(&friend, 1));
+        assert!(!h.delivered(&friend, 1), "old news");
+        assert_eq!(h.undelivered(&friend).iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["iki"]);
+        assert!(!h.is_waiting(&friend, &one));
+    }
+
+    #[test]
+    fn theirs_count_up_and_sit_in_time_order() {
+        let mut h = History::default();
+        let friend = id(1);
+        h.write(friend, 1, "benimki".into(), 15, None);
+        assert!(h.receive(friend, theirs(2, 20)));
+        assert_eq!(h.received(&friend), 0, "still missing their first");
+        assert!(h.receive(friend, theirs(1, 10)));
+        assert_eq!(h.received(&friend), 2);
+        assert!(!h.receive(friend, theirs(1, 10)), "twice");
+        let order: Vec<_> = h.chats[&friend].messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(order, ["t1", "benimki", "t2"]);
+        assert_eq!(h.unread(&friend), 2);
     }
 
     #[test]

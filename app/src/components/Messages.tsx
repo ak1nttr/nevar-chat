@@ -20,6 +20,8 @@ export interface ChatLine {
   text: string;
   atMs: number;
   file?: FileView | null;
+  /** Ours and not delivered yet. */
+  waiting?: boolean;
 }
 
 interface ListProps {
@@ -81,6 +83,11 @@ export function MessageList({ lines, header, empty, toast }: ListProps) {
                 )}
                 {m.text && <p className="msg-text">{m.text}</p>}
                 {m.file && <FileBlock file={m.file} run={run} onView={setViewing} />}
+                {m.waiting && (
+                  <p className="msg-waiting" title="Karşı taraf açınca gider">
+                    bekliyor
+                  </p>
+                )}
               </div>
             </div>
           );

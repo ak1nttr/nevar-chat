@@ -2661,3 +2661,12 @@ img.blurred {
   color: var(--text2);
   text-transform: uppercase;
 }
+
+/* Ours, waiting for them to come online. */
+.msg-waiting {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--faint);
+  text-transform: uppercase;
+}

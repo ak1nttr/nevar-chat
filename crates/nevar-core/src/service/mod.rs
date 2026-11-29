@@ -217,6 +217,8 @@ pub struct MessageView {
     /// Unique within this chat.
     pub key: String,
     pub from_me: bool,
+    /// Ours, and they don't have it yet.
+    pub waiting: bool,
     pub text: String,
     pub at_ms: u64,
     pub file: Option<FileView>,
@@ -532,6 +534,8 @@ struct Inner {
     history: Mutex<History>,
     files: Arc<Files>,
     downloads: Mutex<HashMap<FileHash, Download>>,
+    /// When each friend last got a message notice, so a backlog makes one, not dozens.
+    last_dm_notice: Mutex<HashMap<EndpointId, Instant>>,
     /// Two files at a time, so a pile of pictures doesn't choke a call.
     download_slots: Semaphore,
     room_chat_store: RoomChatStore,
@@ -612,6 +616,7 @@ impl Service {
             history: Mutex::new(history),
             files,
             downloads: Mutex::default(),
+            last_dm_notice: Mutex::default(),
             download_slots: Semaphore::new(2),
             room_chat_store,
             room_chats: Mutex::new(room_chats),
@@ -1190,34 +1195,55 @@ impl Service {
 
     // ----- messages -----
 
-    /// Sends a text message to an online friend.
+    /// Sends a text message to a friend: now if they're online, else when you both are.
     pub fn send_message(&self, to: &EndpointId, text: &str) -> Result<()> {
         if self.contact_state(to) != Some(ContactState::Friend) {
             bail!("you can only message friends");
         }
         let Some(text) = chat::clean_text(text) else { bail!("message is empty") };
-        if !self.0.peers.lock().unwrap().contains_key(to) {
-            bail!("{} is offline", self.display_name(to));
-        }
-        let id = new_call_id();
-        self.send(to, Control::Chat { id, text: text.clone() });
-        let message = Message { id, from_me: true, text, at_ms: unix_ms(SystemTime::now()), file: None };
-        self.update_history(|h| h.push(*to, message));
+        self.write_to(to, text, None);
         Ok(())
+    }
+
+    /// Writes a message into our history, waiting, and sends it if they're here.
+    fn write_to(&self, to: &EndpointId, text: String, file: Option<Attachment>) {
+        let mut message = None;
+        self.update_history(|h| {
+            message = Some(h.write(*to, new_call_id(), text, unix_ms(SystemTime::now()), file));
+            true
+        });
+        if let Some(m) = message {
+            self.send(to, dm(m));
+        }
+    }
+
+    /// They told us how far they've got with ours. On connecting (`resend`), send what they're missing.
+    fn on_dm_progress(&self, from: EndpointId, upto: u64, resend: bool) {
+        if self.contact_state(&from) != Some(ContactState::Friend) {
+            return;
+        }
+        self.update_history(|h| h.delivered(&from, upto));
+        if resend {
+            let missing = self.0.history.lock().unwrap().undelivered(&from);
+            for m in missing.into_iter().filter(|m| m.seq > upto) {
+                self.send(&from, dm(m));
+            }
+        }
     }
 
     /// Our messages with `with`, oldest first.
     pub fn messages(&self, with: &EndpointId) -> Vec<MessageView> {
-        let messages: Vec<Message> = {
+        let messages: Vec<(Message, bool)> = {
             let history = self.0.history.lock().unwrap();
             let Some(chat) = history.chats.get(with) else { return Vec::new() };
-            chat.messages.iter().cloned().collect()
+            chat.messages.iter().map(|m| (m.clone(), history.is_waiting(with, m))).collect()
         };
         messages
             .into_iter()
-            .map(|m| MessageView {
+            .map(|(m, waiting)| MessageView {
                 key: format!("{}{}", if m.from_me { "m" } else { "t" }, m.id),
                 from_me: m.from_me,
+                waiting,
                 file: m.file.as_ref().map(|f| self.file_view(f)),
                 text: m.text,
                 at_ms: m.at_ms,
@@ -1230,7 +1256,8 @@ impl Service {
         self.update_history(|h| h.mark_read(with));
     }
 
-    fn on_chat(&self, from: EndpointId, id: u64, text: String, file: Option<Attachment>) {
+    /// One of their messages. `seq` 0 is the old unnumbered kind; `at_ms` is when they wrote it.
+    fn on_chat(&self, from: EndpointId, seq: u64, id: u64, at_ms: u64, text: String, file: Option<Attachment>) {
         if self.contact_state(&from) != Some(ContactState::Friend) {
             return;
         }
@@ -1249,13 +1276,27 @@ impl Service {
             Some(f) if text.is_empty() => f.name.clone(),
             _ => text.clone(),
         };
-        let message = Message { id, from_me: false, text, at_ms: unix_ms(SystemTime::now()), file };
+        // Their clock may be off; never put a message in the future.
+        let now = unix_ms(SystemTime::now());
+        let at_ms = if at_ms == 0 { now } else { at_ms.min(now) };
+        let message = Message { id, seq, from_me: false, text, at_ms, file };
         let mut is_new = false;
         self.update_history(|h| {
-            is_new = h.push(from, message);
+            is_new = h.receive(from, message);
             is_new
         });
-        if is_new {
+        if seq > 0 {
+            let upto = self.0.history.lock().unwrap().received(&from);
+            self.send(&from, Control::DmAck { upto });
+        }
+        // A pile that waited for us comes all at once: one notice for it, not one each.
+        let quiet = {
+            let mut last = self.0.last_dm_notice.lock().unwrap();
+            let quiet = last.get(&from).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            last.insert(from, Instant::now());
+            quiet
+        };
+        if is_new && !quiet {
             self.notice(Notice::Message { from: from.to_string(), name: self.display_name(&from), text: shown });
         }
     }
@@ -1833,15 +1874,8 @@ impl Service {
         if self.contact_state(to) != Some(ContactState::Friend) {
             bail!("you can only message friends");
         }
-        if !self.0.peers.lock().unwrap().contains_key(to) {
-            bail!("{} is offline", self.display_name(to));
-        }
         let file = self.import_file(source).await?;
-        let text = chat::clean_text(text).unwrap_or_default();
-        let id = new_call_id();
-        self.send(to, Control::ChatFile { id, text: text.clone(), file: file.clone() });
-        let message = Message { id, from_me: true, text, at_ms: unix_ms(SystemTime::now()), file: Some(file) };
-        self.update_history(|h| h.push(*to, message));
+        self.write_to(to, chat::clean_text(text).unwrap_or_default(), Some(file));
         Ok(())
     }
 
@@ -1965,6 +1999,19 @@ impl Service {
             }
             service.changed();
         });
+    }
+
+    /// Someone just connected: try again the files nobody we could reach had, if they might.
+    fn retry_files_from(&self, peer: EndpointId) {
+        let failed: Vec<FileHash> =
+            self.0.downloads.lock().unwrap().iter().filter(|(_, d)| d.failed).map(|(h, _)| *h).collect();
+        for hash in failed {
+            if let Some((file, sources)) = self.find_file(&hash)
+                && sources.contains(&peer)
+            {
+                self.fetch_file(file, sources);
+            }
+        }
     }
 
     /// Fetches a file that just turned up in a message, if it's the kind that comes by itself.
@@ -2619,7 +2666,10 @@ impl Service {
             | Control::Rooms { .. }
             | Control::RoomSync { .. }
             | Control::RoomMessages { .. }
-            | Control::ChatFile { .. } => {
+            | Control::ChatFile { .. }
+            | Control::Dm { .. }
+            | Control::DmSync { .. }
+            | Control::DmAck { .. } => {
                 unreachable!("handled by on_message")
             }
         }
@@ -2722,6 +2772,11 @@ impl Service {
         self.send_rooms(peer);
         let shared = self.shared_rooms(&peer);
         self.ask_for_room_messages(peer, &shared);
+        if self.contact_state(&peer) == Some(ContactState::Friend) {
+            let upto = self.0.history.lock().unwrap().received(&peer);
+            self.send(&peer, Control::DmSync { upto });
+        }
+        self.retry_files_from(peer);
 
         // A call member we were waiting to reach.
         let waiting = {
@@ -2806,8 +2861,11 @@ impl Service {
                 }
                 self.changed();
             }
-            Control::Chat { id, text } => self.on_chat(from, id, text, None),
-            Control::ChatFile { id, text, file } => self.on_chat(from, id, text, Some(file)),
+            Control::Chat { id, text } => self.on_chat(from, 0, id, 0, text, None),
+            Control::ChatFile { id, text, file } => self.on_chat(from, 0, id, 0, text, Some(file)),
+            Control::Dm { seq, id, at_ms, text, file } => self.on_chat(from, seq.max(1), id, at_ms, text, file),
+            Control::DmSync { upto } => self.on_dm_progress(from, upto, true),
+            Control::DmAck { upto } => self.on_dm_progress(from, upto, false),
             Control::Rooms { ops } => self.on_room_ops(from, ops),
             Control::RoomSync { room, have } => self.on_room_sync(from, room, have),
             Control::RoomMessages { messages } => self.on_room_messages(from, messages),
@@ -2906,6 +2964,10 @@ fn clean_name(name: &str) -> Result<String> {
 
 fn default_name() -> String {
     std::env::var("USERNAME").ok().and_then(|n| clean_name(&n).ok()).unwrap_or_else(|| "nevar".into())
+}
+
+fn dm(m: Message) -> Control {
+    Control::Dm { seq: m.seq, id: m.id, at_ms: m.at_ms, text: m.text, file: m.file }
 }
 
 fn new_call_id() -> CallId {

@@ -102,8 +102,12 @@ impl Drop for Peer {
     }
 }
 
-fn rand_suffix() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+/// Unique per peer, even for two tests starting the same name at the same instant.
+fn rand_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("{}-{nanos}-{n}", std::process::id())
 }
 
 async fn befriend(a: &Peer, b: &Peer) {
@@ -324,7 +328,7 @@ async fn files_reach_people_from_whoever_has_them() {
     // Other files wait for a click.
     a.restart().await;
     let doc = vec![42u8; 50_000];
-    a.service.send_room_file(id, FileSource::Bytes { name: "notlar.pdf".into(), bytes: doc.clone() }, "").await.unwrap();
+    a.service.send_room_file(id, FileSource::Bytes { name: "notlar.pdf".into(), bytes: doc.clone() }, "").await.map_err(|e| format!("{e:#}")).unwrap();
     let wait_line = || async {
         for _ in 0..600 {
             if let Some(f) = b.service.room_messages(id).into_iter().filter_map(|l| l.file).find(|f| f.name == "notlar.pdf") {
@@ -360,4 +364,49 @@ async fn files_between_friends() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(file_arrives(&b, &hash.expect("the message came")).await, picture);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_to_friends_wait_for_them() {
+    use nevar_core::service::FileSource;
+    let (a, mut b) = tokio::join!(Peer::start("Ayse"), Peer::start("Burak"));
+    befriend(&a, &b).await;
+    let (a_id, b_id) = (a.id(), b.id());
+
+    // Burak closes nevar; Ayse writes and sends a picture anyway. They wait.
+    b.service.shutdown().await;
+    a.wait_for("Burak offline", |s| s.contacts.iter().any(|c| c.id == b_id.to_string() && !c.online)).await;
+    a.service.send_message(&b_id, "neredesin").unwrap();
+    let picture = vec![9u8; 80_000];
+    a.service.send_file(&b_id, FileSource::Bytes { name: "foto.png".into(), bytes: picture.clone() }, "").await.unwrap();
+    let mine = a.service.messages(&b_id);
+    assert_eq!(mine.len(), 2);
+    assert!(mine.iter().all(|m| m.waiting));
+
+    // He's back: both arrive, in order, and stop waiting on Ayse's side.
+    b.restart().await;
+    for _ in 0..300 {
+        if b.service.messages(&a_id).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let got = b.service.messages(&a_id);
+    assert_eq!(got.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["neredesin", ""]);
+    assert_eq!(file_arrives(&b, &got[1].file.as_ref().unwrap().hash).await, picture);
+    a.wait_for("delivered", |_| a.service.messages(&b_id).iter().all(|m| !m.waiting)).await;
+    b.wait_notice("one notice for the pile", |n| matches!(n, Notice::Message { text, .. } if text == "neredesin")).await;
+
+    // Both ways, and nothing doubles when they reconnect again.
+    b.service.send_message(&a_id, "buradayım").unwrap();
+    for _ in 0..300 {
+        if a.service.messages(&b_id).len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    b.restart().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(a.service.messages(&b_id).len(), 3);
+    assert_eq!(b.service.messages(&a_id).len(), 3);
 }

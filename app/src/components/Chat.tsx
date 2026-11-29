@@ -28,7 +28,7 @@ export function FriendChatPanel({ state, id, toast }: { state: AppState; id: str
   useEffect(() => {
     if (unread > 0) api.markRead(id).catch(() => {});
   }, [unread, id]);
-  const dropping = useDropFiles(friend?.online ? { to: id } : null, toast);
+  const dropping = useDropFiles(friend ? { to: id } : null, toast);
 
   if (!friend) return null;
   const lines = messages.map((m) => ({
@@ -39,6 +39,7 @@ export function FriendChatPanel({ state, id, toast }: { state: AppState; id: str
     text: m.text,
     atMs: m.atMs,
     file: m.file,
+    waiting: m.waiting,
   }));
 
   return (
@@ -46,7 +47,7 @@ export function FriendChatPanel({ state, id, toast }: { state: AppState; id: str
       <MessageList
         lines={lines}
         toast={toast}
-        empty="Henüz mesaj yok. Mesajlar ikiniz de çevrimiçiyken gider ve yalnızca bu bilgisayarda saklanır."
+        empty="Henüz mesaj yok. Kapalıyken yazdıkların, ikiniz de açık olduğunuzda gider. Mesajlar yalnızca sizin bilgisayarlarınızda durur."
       />
       <Composer
         onSend={(text) =>
@@ -55,8 +56,7 @@ export function FriendChatPanel({ state, id, toast }: { state: AppState; id: str
             throw e;
           })
         }
-        disabled={!friend.online}
-        placeholder={friend.online ? "Mesaj yaz" : `${friend.name} çevrimdışı, mesaj gitmez`}
+        placeholder={friend.online ? "Mesaj yaz" : `${friend.name} çevrimdışı, açınca gider`}
         target={{ to: id }}
         toast={toast}
       />

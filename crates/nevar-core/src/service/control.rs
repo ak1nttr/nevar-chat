@@ -78,6 +78,13 @@ pub enum Control {
     RoomMessages { messages: Vec<RoomMessage> },
     /// A text message with a file. The file itself comes on its own stream when asked for.
     ChatFile { id: u64, text: String, file: Attachment },
+    /// A message to a friend, numbered (`seq`) so nothing is lost or doubled. Replaces `Chat`
+    /// and `ChatFile`, which only went out while both were online. `at_ms` is when it was written.
+    Dm { seq: u64, id: u64, at_ms: u64, text: String, file: Option<Attachment> },
+    /// On connecting: I have your messages up to `upto`; send me the rest.
+    DmSync { upto: u64 },
+    /// I have your messages up to `upto` (after each one arrives).
+    DmAck { upto: u64 },
 }
 
 /// Room messages per [`Control::RoomMessages`]: at the longest, still well under [`MAX_MESSAGE`].

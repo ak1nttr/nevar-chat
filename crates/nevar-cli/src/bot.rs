@@ -396,19 +396,22 @@ impl Bot {
             return;
         }
         let state = self.service.state();
+        // Whoever wrote last, else an online friend, else any friend: it waits until they're on.
+        let friends = || state.contacts.iter().filter(|c| c.state == ContactState::Friend);
         let to = self.last_chat.or_else(|| {
-            state
-                .contacts
-                .iter()
-                .find(|c| c.state == ContactState::Friend && c.online)
+            friends()
+                .find(|c| c.online)
+                .or_else(|| friends().next())
                 .and_then(|c| EndpointId::from_str(&c.id).ok())
         });
         let Some(to) = to else {
-            println!("Mesaj atacak çevrimiçi arkadaş yok.");
+            println!("Mesaj atacak arkadaş yok.");
             return;
         };
+        let online = state.contacts.iter().any(|c| c.id == to.to_string() && c.online);
         match self.service.send_message(&to, text) {
-            Ok(()) => println!("✉ Gönderildi."),
+            Ok(()) if online => println!("✉ Gönderildi."),
+            Ok(()) => println!("✉ Çevrimdışı, açınca gidecek."),
             Err(e) => println!("! Gidemedi: {e:#}"),
         }
     }
@@ -499,7 +502,7 @@ Komutlar:
   sustur [isim]     görüşmeyi ben başlattıysam mikrofonunu kapatır
   aç [isim]         susturduğum mikrofonunu geri açar
   konuş             biri beni susturduysa mikrofonumu geri açar
-  mesaj <metin>     sana mesaj atar
+  mesaj <metin>     sana mesaj atar (kapalıysan açınca gider)
   oda               odaları listeler; davetleri kendiliğinden kabul eder
   oda kur <ad>      oda kurar ve bütün arkadaşlarımı davet eder
   oda gir <ad>      odaya girer (biri odadaysa zaten kendiliğimden girerim)

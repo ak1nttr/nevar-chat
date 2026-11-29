@@ -125,6 +125,8 @@ export interface Message {
   /** Unique within the chat. */
   key: string;
   fromMe: boolean;
+  /** Ours, and they don't have it yet: it goes when you're both online. */
+  waiting: boolean;
   text: string;
   atMs: number;
   file: FileView | null;

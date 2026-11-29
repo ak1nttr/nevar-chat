@@ -49,11 +49,11 @@ const guest = { id: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7
 
 const minutesAgo = (m: number) => Date.now() - m * 60_000;
 const messages: Message[] = [
-  { key: "t1", fromMe: false, text: "akşam maç var, girecek misin?", atMs: minutesAgo(26 * 60), file: null },
-  { key: "m1", fromMe: true, text: "girerim, 9 gibi", atMs: minutesAgo(26 * 60 - 3), file: null },
-  { key: "t2", fromMe: false, text: "selam\nbugün de girelim mi?", atMs: minutesAgo(14), file: null },
-  { key: "t3", fromMe: false, text: "Selin de gelecekmiş", atMs: minutesAgo(13), file: null },
-  { key: "m2", fromMe: true, text: "olur, yarım saate bilgisayardayım", atMs: minutesAgo(2), file: null },
+  { key: "t1", fromMe: false, waiting: false, text: "akşam maç var, girecek misin?", atMs: minutesAgo(26 * 60), file: null },
+  { key: "m1", fromMe: true, waiting: false, text: "girerim, 9 gibi", atMs: minutesAgo(26 * 60 - 3), file: null },
+  { key: "t2", fromMe: false, waiting: false, text: "selam\nbugün de girelim mi?", atMs: minutesAgo(14), file: null },
+  { key: "t3", fromMe: false, waiting: false, text: "Selin de gelecekmiş", atMs: minutesAgo(13), file: null },
+  { key: "m2", fromMe: true, waiting: true, text: "olur, yarım saate bilgisayardayım", atMs: minutesAgo(2), file: null },
 ];
 let micTestOn = false;
 
@@ -289,7 +289,7 @@ mockIPC(
         setTimeout(() => emit("state-changed"));
         return;
       case "send_message":
-        messages.push({ key: `m${messages.length}`, fromMe: true, text: (args as { text: string }).text, atMs: Date.now(), file: null });
+        messages.push({ key: `m${messages.length}`, fromMe: true, waiting: false, text: (args as { text: string }).text, atMs: Date.now(), file: null });
         return;
       case "start_mic_test":
         micTestOn = true;

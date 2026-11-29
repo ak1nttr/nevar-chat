@@ -21,7 +21,7 @@ stoat berbat çalışıyor, delay var. discord TR'de yasaklı. teamspeak kötü 
 - **Arama.** Birebir ya da 10 kişiye kadar grup araması. Aradığını odaya da çağırabilirsin.
 - **Müzik paylaşımı.** Spotify'ı ya da sesi çıkan herhangi bir uygulamayı görüşmeye stereo verirsin.
 - **Oyun içi panel.** Oyunun üstünde kim konuşuyor görürsün, kısayolla susturur, sesini kaparsın. Hiçbir şey oyuna enjekte edilmez, anti-cheat'e takılmaz.
-- **Mesajlar.** Arkadaşlarla birebir yazışma, dosya da atılıyor. Şimdilik ikiniz de açıkken gidiyor, o da değişecek.
+- **Mesajlar.** Arkadaşlarla birebir yazışma, dosya da atılıyor. Arkadaşın kapalıyken yazdığın mesaj "bekliyor" diye durur, ikiniz de açık olduğunuz an gider. Arada bağlantı koparsa da kaybolmaz.
 
 > [!NOTE]
 > 0.6 eski sürümlerle konuşamaz, herkes güncellesin. Güncelleme zaten kendi geliyor. Eski sürümdeki arkadaşının yanında "eski sürüm" yazar.
@@ -33,7 +33,7 @@ stoat berbat çalışıyor, delay var. discord TR'de yasaklı. teamspeak kötü 
 ## Nasıl çalışır
 
 - **Ağ:** [iroh](https://iroh.computer). Eşler public key ile bağlanır; NAT hole punching doğrudan yol açar, olmazsa iroh'un public relay'leri devreye girer. Uçtan uca QUIC/TLS.
-- **Odalar:** Sunucu olmadığı için odanın kaydını her üye kendisi tutuyor. Kim davet etti, kim girdi, kim moderatör, hepsi imzalı değişiklikler halinde saklanıyor. Üyeler bağlandıkça bunları birbirine aktarıyor, herkes aynı sırayla işleyip aynı sonuca varıyor. İmza olduğu için kimse sahte bir değişiklik yayamıyor. Oda mesajları da aynı mantıkla: herkes kendi mesajlarını numaralayıp imzalıyor, bağlanınca "bende şuna kadar var" deniyor, eksikler tamamlanıyor.
+- **Odalar:** Sunucu olmadığı için odanın kaydını her üye kendisi tutuyor. Kim davet etti, kim girdi, kim moderatör, hepsi imzalı değişiklikler halinde saklanıyor. Üyeler bağlandıkça bunları birbirine aktarıyor, herkes aynı sırayla işleyip aynı sonuca varıyor. İmza olduğu için kimse sahte bir değişiklik yayamıyor. Oda mesajları da aynı mantıkla: herkes kendi mesajlarını numaralayıp imzalıyor, bağlanınca "bende şuna kadar var" deniyor, eksikler tamamlanıyor. Birebir mesajlar da numaralı: bağlanınca iki taraf "senden şuna kadar aldım" diyor, eksikler o an gidiyor.
 - **Dosyalar:** Her dosya içeriğinin BLAKE3 hash'iyle tanınıyor, bu yüzden dosya kimdeyse ondan istenebiliyor. Aktarım yarıda kalırsa kaldığı yerden devam ediyor, sonunda hash tutuyor mu diye kontrol ediliyor. Dosyalar uygulama klasöründe normal dosya olarak duruyor; 5 GB'ı geçince en eski kullanılanlar siliniyor.
 - **Ses:** Opus (libopus), 32 kbps, 20 ms frame'ler halinde QUIC datagram'ları üzerinden. Adaptif jitter buffer, FEC ile kurtarma ve kayıp gizleme.
 - **Ses işleme:** WebRTC AEC3 yankı engelleme ve AGC2 ([sonora](https://crates.io/crates/sonora) ile), RNNoise gürültü bastırma ve ses algılama ([nnnoiseless](https://crates.io/crates/nnnoiseless) ile).
