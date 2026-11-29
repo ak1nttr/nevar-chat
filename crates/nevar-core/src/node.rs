@@ -9,7 +9,11 @@ use iroh::{
 
 /// ALPN for all nevar traffic. Bump the version on breaking protocol changes.
 /// 1: group calls (call IDs in the control messages).
-pub const ALPN: &[u8] = b"nevar/1";
+/// 2: rooms; from here on, messages a peer doesn't know are skipped instead of
+///    breaking the connection, so new messages no longer need a bump.
+pub const ALPN: &[u8] = b"nevar/2";
+/// Still accepted, only to tell the user that friend needs to update.
+pub const OLD_ALPN: &[u8] = b"nevar/1";
 
 /// A running peer: one iroh endpoint that both dials and accepts.
 #[derive(Clone)]
@@ -36,7 +40,7 @@ impl Node {
         let endpoint = Endpoint::builder(presets::N0)
             .dns_resolver(dns)
             .secret_key(secret_key)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), OLD_ALPN.to_vec()])
             .bind()
             .await
             .context("binding endpoint")?;

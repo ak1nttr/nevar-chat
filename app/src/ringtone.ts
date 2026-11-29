@@ -40,6 +40,26 @@ export function startRinging(kind: "incoming" | "outgoing"): () => void {
   return () => clearInterval(timer);
 }
 
+/** Someone came into the room we're in (rising), or left it (falling). Softer than a ring. */
+export function roomCue(joined: boolean) {
+  const at = audio().currentTime + 0.02;
+  const notes = joined ? [523, 784] : [784, 523];
+  notes.forEach((freq, i) => {
+    const ac = audio();
+    const start = at + i * 0.11;
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = "sine";
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0, start);
+    gain.gain.linearRampToValueAtTime(0.06, start + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.35);
+    osc.connect(gain).connect(ac.destination);
+    osc.start(start);
+    osc.stop(start + 0.4);
+  });
+}
+
 /** A quick blip after a shortcut: rising when something turns back on, falling when it turns off. */
 export function toggleCue(off: boolean) {
   const ac = audio();

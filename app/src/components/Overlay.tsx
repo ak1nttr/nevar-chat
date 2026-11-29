@@ -260,7 +260,7 @@ function CallCard({ state, run }: { state: AppState; run: (p: Promise<unknown>) 
     );
   }
 
-  const names = joinNames((active ? call.members : call.ringing).map((p) => p.name));
+  const names = call.roomName ?? joinNames((active ? call.members : call.ringing).map((p) => p.name));
   return (
     <section className="qm-call">
       <p className="qm-call-title">

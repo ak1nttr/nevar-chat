@@ -24,18 +24,26 @@ export function CallBar({ state, call, onOpen, toast }: Props) {
   const stats = useCallStats(active);
   const run = (p: Promise<unknown>) => p.catch((e) => toast(describeError(e)));
   const people = active ? call.members : call.ringing;
-  const group = call.members.length + call.ringing.length > 1;
+  const room = call.room != null;
+  const group = room || call.members.length + call.ringing.length > 1;
 
   const talking = active && !state.deafened
     ? call.members.filter((m) => displayLevel(stats?.peers.find((p) => p.id === m.id)?.level ?? 0) > TALKING)
     : [];
   const loudest = state.deafened ? 0 : Math.max(0, ...(stats?.peers.map((p) => displayLevel(p.level)) ?? []));
-  const status = !active ? "çalıyor" : talking.length > 0 ? `${joinNames(talking.map((m) => m.name.split(" ")[0]))} konuşuyor` : "görüşme";
+  const status = !active
+    ? "çalıyor"
+    : talking.length > 0
+      ? `${joinNames(talking.map((m) => m.name.split(" ")[0]))} konuşuyor`
+      : room
+        ? (call.roomName ?? "oda")
+        : "görüşme";
+  const names = room && people.length === 0 ? "odada yalnızsın" : joinNames(people.map((p) => p.name));
 
   return (
     <div className="callbar" role="region" aria-label="Görüşme">
       <VoiceBand
-        letters={people.map((p) => p.name).join("")}
+        letters={people.map((p) => p.name).join("") || (call.roomName ?? "nevar")}
         level={loudest > TALKING ? loudest : 0}
         look="strip"
         className="callbar-field"
@@ -43,7 +51,7 @@ export function CallBar({ state, call, onOpen, toast }: Props) {
       <button className="callbar-open" onClick={onOpen} title="Görüşmeye dön">
         <span className="callbar-text">
           <span className="callbar-status">{status}</span>
-          <span className="callbar-names">{joinNames(people.map((p) => p.name))}</span>
+          <span className="callbar-names">{names}</span>
         </span>
         {active && <Rolling className="num callbar-time" text={formatDuration(elapsed)} />}
       </button>

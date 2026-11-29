@@ -5,8 +5,11 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.22"
+blake3 = { version = "1.8.8", features = ["mmap"] }
 bytes = "1.12.1"
 cpal = "0.18.2"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 iroh = "1.4.1"
 nnnoiseless = "0.5.2"
 opus = "0.4.0"

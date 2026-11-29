@@ -16,7 +16,8 @@ use anyhow::{Context, Result};
 use nevar_core::{
     EndpointId,
     audio::{FRAME_SAMPLES, Frame, SAMPLE_RATE, STEREO_SAMPLES, StereoFrame, virtual_card::MicSource},
-    service::{AppState, AudioMode, CallPhase, Event, Notice, Service},
+    rooms::RoomId,
+    service::{AppState, AudioMode, CallPhase, Event, FileSource, Notice, RoomView, Service},
     store::{ContactState, Mode},
 };
 use tokio::{
@@ -72,7 +73,7 @@ pub async fn run(profile: &str) -> Result<()> {
     println!("  Komutlar için: yardım");
     println!();
 
-    let mut bot = Bot { service: service.clone(), voice, last_chat: None, answering: false };
+    let mut bot = Bot { service: service.clone(), voice, last_chat: None, answering: false, follow: true };
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         tokio::select! {
@@ -111,6 +112,8 @@ struct Bot {
     last_chat: Option<EndpointId>,
     /// An answer is on its way, so the incoming call isn't answered twice.
     answering: bool,
+    /// Goes into a room's voice when someone else is there, and out when they've all left.
+    follow: bool,
 }
 
 impl Bot {
@@ -127,6 +130,10 @@ impl Bot {
                 Ok(()) => println!("✓ {} artık arkadaşım.", c.name),
                 Err(e) => println!("! {} isteği kabul edilemedi: {e:#}", c.name),
             }
+        }
+
+        if self.follow {
+            self.follow_rooms(&state);
         }
 
         let ringing = state.call.as_ref().is_some_and(|c| c.phase == CallPhase::Incoming);
@@ -168,7 +175,125 @@ impl Bot {
             Notice::Removed { name } => println!("☎ {name} beni görüşmeden çıkardı."),
             Notice::Silenced { name } => println!("☎ {name} mikrofonumu kapattı. Açmak için: konuş"),
             Notice::Unsilenced { name } => println!("☎ {name} mikrofonumu geri açtı."),
+            Notice::RoomInvite { room, name, by } => {
+                println!("⌂ {by} beni \"{name}\" odasına davet etti, kabul ediyorum.");
+                let result = room.parse::<RoomId>().map_err(anyhow::Error::from).and_then(|id| self.service.answer_room_invite(id, true));
+                if let Err(e) = result {
+                    println!("! Kabul edemedim: {e:#}");
+                }
+            }
+            Notice::RoomRemoved { name } => println!("⌂ \"{name}\" odasından çıkarıldım."),
+            Notice::RoomDeleted { name } => println!("⌂ \"{name}\" odası silindi."),
+            Notice::RoomMessage { room, name, who, text } => {
+                println!("⌂ {name} · {who}: {text}");
+                // Answers only when spoken to, so a busy room doesn't fill up with echoes.
+                if fold(&text).contains("bot") {
+                    let reply: String = format!("{who}, aldım: {text}").chars().take(500).collect();
+                    let result = room.parse::<RoomId>().map_err(anyhow::Error::from).and_then(|id| self.service.send_room_message(id, &reply));
+                    if let Err(e) = result {
+                        println!("! Odaya yazamadım: {e:#}");
+                    }
+                }
+            }
+            Notice::RoomEntered { name, who, .. } => println!("⌂ {who} \"{name}\" odasına girdi."),
             Notice::Error { message } => println!("! {message}"),
+        }
+    }
+
+    /// Like a friend hanging out in a room: joins whoever is there, leaves once alone.
+    fn follow_rooms(&self, state: &AppState) {
+        let me = &state.me.id;
+        let occupied = |r: &RoomView| r.members.iter().any(|m| m.here && m.id != *me);
+        match &state.call {
+            None => {
+                let Some(room) = state.rooms.iter().find(|r| r.role.is_some() && occupied(r)) else { return };
+                match room.id.parse::<RoomId>().map_err(anyhow::Error::from).and_then(|id| self.service.join_room(id)) {
+                    Ok(()) => println!("⌂ \"{}\" odasına girdim. {}", room.name, voice_hint(Voice::Echo)),
+                    Err(e) => println!("! Odaya giremedim: {e:#}"),
+                }
+            }
+            Some(call) => {
+                let Some(room) = state.rooms.iter().find(|r| call.room.as_ref() == Some(&r.id)) else { return };
+                if !occupied(room) && call.members.is_empty() {
+                    self.service.hang_up();
+                    println!("⌂ \"{}\" odasında kimse kalmadı, çıktım.", room.name);
+                }
+            }
+        }
+    }
+
+    /// Room commands: list, go in, create one with all online friends, stop following.
+    fn room_command(&mut self, arg: &str) {
+        let state = self.service.state();
+        let (sub, rest) = arg.split_once(' ').map_or((arg, ""), |(c, a)| (c, a.trim()));
+        match fold(sub).as_str() {
+            "" | "liste" => {
+                if state.rooms.is_empty() {
+                    println!("Hiç odam yok. Kurmak için: oda kur <ad>");
+                }
+                for r in &state.rooms {
+                    let here: Vec<_> = r.members.iter().filter(|m| m.here).map(|m| m.name.as_str()).collect();
+                    let status = if r.role.is_none() { " (davetliyim)".to_string() } else if here.is_empty() { String::new() } else { format!(" · içeride: {}", here.join(", ")) };
+                    println!("⌂ {}: {} üye{status}", r.name, r.members.len());
+                }
+            }
+            "kur" => {
+                let friends: Vec<EndpointId> = state
+                    .contacts
+                    .iter()
+                    .filter(|c| c.state == ContactState::Friend)
+                    .filter_map(|c| EndpointId::from_str(&c.id).ok())
+                    .collect();
+                let name = if rest.is_empty() { "Bot odası" } else { rest };
+                match self.service.create_room(name, &friends) {
+                    Ok(_) => println!("⌂ \"{name}\" odasını kurdum, arkadaşlarımı davet ettim."),
+                    Err(e) => println!("! Kuramadım: {e:#}"),
+                }
+            }
+            "gir" => {
+                let wanted = fold(rest);
+                let Some(room) = state.rooms.iter().find(|r| r.role.is_some() && fold(&r.name).contains(&wanted)) else {
+                    return println!("Bu isimde girebileceğim oda yok.");
+                };
+                match room.id.parse::<RoomId>().map_err(anyhow::Error::from).and_then(|id| self.service.join_room(id)) {
+                    Ok(()) => println!("⌂ \"{}\" odasına girdim.", room.name),
+                    Err(e) => println!("! Giremedim: {e:#}"),
+                }
+            }
+            "yaz" => {
+                // The room we're in, else the first one we're a member of.
+                let room = state
+                    .rooms
+                    .iter()
+                    .find(|r| state.call.as_ref().and_then(|c| c.room.as_ref()) == Some(&r.id))
+                    .or_else(|| state.rooms.iter().find(|r| r.role.is_some()));
+                let Some(room) = room else { return println!("Yazacak oda yok.") };
+                if rest.is_empty() {
+                    return println!("Kullanım: oda yaz selam millet");
+                }
+                match room.id.parse::<RoomId>().map_err(anyhow::Error::from).and_then(|id| self.service.send_room_message(id, rest)) {
+                    Ok(()) => println!("⌂ \"{}\" odasına yazdım.", room.name),
+                    Err(e) => println!("! Yazamadım: {e:#}"),
+                }
+            }
+            "resim" | "dosya" => {
+                let Some(room) = state.rooms.iter().find(|r| r.role.is_some()) else { return println!("Gönderecek oda yok.") };
+                let Ok(id) = room.id.parse::<RoomId>() else { return };
+                let (name, bytes) = if fold(sub) == "resim" { ("bot-resmi.png".to_string(), test_picture()) } else { ("bot-dosyasi.bin".to_string(), vec![7u8; 3 * 1024 * 1024]) };
+                let service = self.service.clone();
+                let room_name = room.name.clone();
+                tokio::spawn(async move {
+                    match service.send_room_file(id, FileSource::Bytes { name: name.clone(), bytes }, "").await {
+                        Ok(()) => println!("⌂ \"{room_name}\" odasına {name} gönderdim."),
+                        Err(e) => println!("! Gönderemedim: {e:#}"),
+                    }
+                });
+            }
+            "takip" => {
+                self.follow = !matches!(fold(rest).as_str(), "kapat" | "dur" | "yok");
+                println!("⌂ Odalara kendiliğimden {}.", if self.follow { "girip çıkıyorum" } else { "girmiyorum" });
+            }
+            _ => println!("Kullanım: oda [liste | kur <ad> | gir <ad> | yaz <mesaj> | resim | dosya | takip kapat]"),
         }
     }
 
@@ -186,6 +311,7 @@ impl Bot {
                 println!("☎ Görüşmeden çıktım.");
             }
             "mesaj" => self.message(arg),
+            "oda" => self.room_command(arg),
             "yanki" => self.set_voice(Voice::Echo),
             "melodi" | "ton" => self.set_voice(Voice::Tune),
             "muzik" => match fold(arg).as_str() {
@@ -270,19 +396,22 @@ impl Bot {
             return;
         }
         let state = self.service.state();
+        // Whoever wrote last, else an online friend, else any friend: it waits until they're on.
+        let friends = || state.contacts.iter().filter(|c| c.state == ContactState::Friend);
         let to = self.last_chat.or_else(|| {
-            state
-                .contacts
-                .iter()
-                .find(|c| c.state == ContactState::Friend && c.online)
+            friends()
+                .find(|c| c.online)
+                .or_else(|| friends().next())
                 .and_then(|c| EndpointId::from_str(&c.id).ok())
         });
         let Some(to) = to else {
-            println!("Mesaj atacak çevrimiçi arkadaş yok.");
+            println!("Mesaj atacak arkadaş yok.");
             return;
         };
+        let online = state.contacts.iter().any(|c| c.id == to.to_string() && c.online);
         match self.service.send_message(&to, text) {
-            Ok(()) => println!("✉ Gönderildi."),
+            Ok(()) if online => println!("✉ Gönderildi."),
+            Ok(()) => println!("✉ Çevrimdışı, açınca gidecek."),
             Err(e) => println!("! Gidemedi: {e:#}"),
         }
     }
@@ -373,7 +502,14 @@ Komutlar:
   sustur [isim]     görüşmeyi ben başlattıysam mikrofonunu kapatır
   aç [isim]         susturduğum mikrofonunu geri açar
   konuş             biri beni susturduysa mikrofonumu geri açar
-  mesaj <metin>     sana mesaj atar
+  mesaj <metin>     sana mesaj atar (kapalıysan açınca gider)
+  oda               odaları listeler; davetleri kendiliğinden kabul eder
+  oda kur <ad>      oda kurar ve bütün arkadaşlarımı davet eder
+  oda gir <ad>      odaya girer (biri odadaysa zaten kendiliğimden girerim)
+  oda yaz <mesaj>   içinde olduğum (ya da ilk) odanın sohbetine yazar
+                    odada içinde \"bot\" geçen mesajlara cevap veririm
+  oda resim         ilk odaya bir test resmi gönderir (dosya: 3 MB'lık bir dosya)
+  oda takip kapat   odalara kendiliğimden girmeyi bırakır (takip aç: geri açar)
   yankı             sesini {ECHO_SECONDS} sn sonra geri yollar (görüşmede varsayılan)
   müzik             müzik kanalından stereo melodi paylaşır (müzik dur: durdurur)
   melodi            ses kanalından melodi çalar
@@ -478,4 +614,16 @@ impl MicSource for BotMic {
             _ => [0.0; FRAME_SAMPLES],
         }
     }
+}
+
+/// A colourful 800x500 PNG, different every time, for trying pictures in chats.
+fn test_picture() -> Vec<u8> {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let shift = (seed % 255) as u8;
+    let img = image::RgbImage::from_fn(800, 500, |x, y| {
+        image::Rgb([(x / 4) as u8 ^ shift, (y / 2) as u8, ((x + y) / 6) as u8 ^ shift.rotate_left(3)])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).expect("encoding a PNG");
+    out.into_inner()
 }

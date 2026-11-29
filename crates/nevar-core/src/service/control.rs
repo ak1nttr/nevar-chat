@@ -8,8 +8,14 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    files::Attachment,
+    room_chat::RoomMessage,
+    rooms::{Op, RoomId},
+};
+
 /// Upper bound for one message; anything larger is a broken or hostile peer.
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// How I see the other person. Sent on connect and whenever it changes,
 /// so both sides can reconcile (see `Service::reconcile`).
@@ -63,7 +69,29 @@ pub enum Control {
     /// off and you haven't touched it since (`!on`). You can always turn it back on yourself.
     /// From a silenced member to the host, `!on`: I turned my mic back on myself.
     Silence { call: CallId, on: bool },
+    // New in 0.6.
+    /// Changes to rooms we share. Sent in full on connecting, then as they happen.
+    Rooms { ops: Vec<Op> },
+    /// What I have of `room`'s chat, per author: send me what comes after.
+    RoomSync { room: RoomId, have: Vec<(EndpointId, u64)> },
+    /// Messages in rooms we share: new ones, or ones you asked for.
+    RoomMessages { messages: Vec<RoomMessage> },
+    /// A text message with a file. The file itself comes on its own stream when asked for.
+    ChatFile { id: u64, text: String, file: Attachment },
+    /// A message to a friend, numbered (`seq`) so nothing is lost or doubled. Replaces `Chat`
+    /// and `ChatFile`, which only went out while both were online. `at_ms` is when it was written.
+    Dm { seq: u64, id: u64, at_ms: u64, text: String, file: Option<Attachment> },
+    /// On connecting: I have your messages up to `upto`; send me the rest.
+    DmSync { upto: u64 },
+    /// I have your messages up to `upto` (after each one arrives).
+    DmAck { upto: u64 },
 }
+
+/// Room messages per [`Control::RoomMessages`]: at the longest, still well under [`MAX_MESSAGE`].
+pub const ROOM_MESSAGES_PER_MESSAGE: usize = 16;
+
+/// Changes per [`Control::Rooms`] message, to stay well under [`MAX_MESSAGE`].
+pub const ROOM_OPS_PER_MESSAGE: usize = 100;
 
 pub async fn write(send: &mut SendStream, msg: &Control) -> Result<()> {
     let body = postcard::to_stdvec(msg)?;
@@ -72,7 +100,9 @@ pub async fn write(send: &mut SendStream, msg: &Control) -> Result<()> {
     Ok(())
 }
 
-pub async fn read(recv: &mut RecvStream) -> Result<Control> {
+/// Reads the next message. `None` for one we can't decode, probably because it comes
+/// from a newer nevar: it's skipped, and the connection carries on.
+pub async fn read(recv: &mut RecvStream) -> Result<Option<Control>> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -81,5 +111,5 @@ pub async fn read(recv: &mut RecvStream) -> Result<Control> {
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    Ok(postcard::from_bytes(&body)?)
+    Ok(postcard::from_bytes(&body).ok())
 }
