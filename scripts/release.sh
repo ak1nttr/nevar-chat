@@ -45,7 +45,7 @@ BUNDLE="target/release/bundle/nsis"
 INSTALLER="nevar_${VERSION}_x64-setup.exe"
 OUT="dist/$TAG"
 mkdir -p "$OUT"
-cp "$BUNDLE/$INSTALLER" "$OUT/"
+cp "$BUNDLE/$INSTALLER" "$BUNDLE/$INSTALLER.sig" "$OUT/"
 
 # The manifest the app's updater reads from releases/latest/download/latest.json.
 NOTES="$NOTES" VERSION="$VERSION" SIG_FILE="$BUNDLE/$INSTALLER.sig" \

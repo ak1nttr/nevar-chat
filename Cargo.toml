@@ -12,6 +12,13 @@ lto = true
 opt-level = 3
 strip = true
 
+# Full debug info is most of target/debug's size and nobody steps through it in a debugger.
+# Line tables are enough for panics and backtraces to point at the right line.
+[profile.dev]
+debug = "line-tables-only"
+
 # Audio processing is too slow unoptimized; keep dependencies fast even in dev builds.
+# Dependencies get no debug info at all.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
