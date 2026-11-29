@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{EndpointId, service::control::Relation, voice::TransmitMode};
+use crate::{EndpointId, rooms::Rooms, service::control::Relation, voice::TransmitMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -21,6 +21,10 @@ pub struct Stored {
     pub settings: Settings,
     /// How loud each person plays in calls, when not 1.0. Kept for guests too.
     pub volumes: BTreeMap<EndpointId, f32>,
+    /// Every room we're in, were invited to, or used to be in.
+    pub rooms: Rooms,
+    /// Names people in our rooms who aren't our friends gave themselves.
+    pub names: BTreeMap<EndpointId, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

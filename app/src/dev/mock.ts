@@ -1,10 +1,11 @@
 // Dev-only fake backend, so the UI can be designed in a plain browser.
 // Loaded only by `pnpm dev` outside Tauri. Pick a scene with
-// `?scene=home|chat|call|music|call-home|overlay|menu|group|host|incoming|incoming-group|ringing|settings|empty|alone|update`.
+// `?scene=home|chat|call|music|call-home|overlay|menu|group|host|incoming|incoming-group|ringing|settings|empty|alone|update|
+//   room|room-settings|new-room|room-call|room-alone|rooms`.
 
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { AppState, CallStats, Devices, Message } from "../api";
+import type { AppState, CallStats, Devices, Message, Role, Room, RoomLine } from "../api";
 
 const scene = new URLSearchParams(location.search).get("scene") ?? "home";
 const overlayScene = scene === "overlay" || scene === "menu";
@@ -56,16 +57,59 @@ const messages: Message[] = [
 ];
 let micTestOn = false;
 
+const line = (kind: RoomLine["kind"], who: { id: string; name: string }, text: string, mins: number): RoomLine => ({
+  key: `${kind}${mins}${who.id}`,
+  kind,
+  fromMe: who.id === me.id,
+  authorId: who.id,
+  author: who.id === me.id ? "Sen" : who.name,
+  text,
+  atMs: minutesAgo(mins),
+});
+const roomLines: RoomLine[] = [
+  line("joined", guest, "", 25 * 60),
+  line("message", friends[0], "bu akşam kim var?", 24 * 60),
+  line("message", me, "ben varım 9 gibi", 24 * 60 - 2),
+  line("message", guest, "ben de gelirim", 24 * 60 - 1),
+  line("message", friends[0], "ranked mi normal mi", 40),
+  line("message", friends[0], "bence normal açalım ısınana kadar", 39),
+  line("message", guest, "olur, ses girdim bekliyorum", 12),
+  line("left", friends[2], "", 5),
+];
+
 function callFor(scene: string): AppState["call"] {
-  const call = { caller: null, members: [], ringing: [], sinceMs: null, sharing: scene === "music" ? "Spotify" : null, host: me.id as string | null };
+  const call = {
+    caller: null,
+    members: [],
+    ringing: [],
+    sinceMs: null,
+    sharing: scene === "music" ? "Spotify" : null,
+    host: me.id as string | null,
+    canModerate: true,
+    room: null as string | null,
+    roomName: null as string | null,
+  };
   switch (scene) {
+    case "room-call":
+      return {
+        ...call,
+        phase: "active",
+        members: [person(friends[0]), guest],
+        sinceMs: Date.now() - 2_710_000,
+        room: "1001",
+        roomName: "Akşam oyunu",
+        canModerate: false,
+        host: friends[0].id,
+      };
+    case "room-alone":
+      return { ...call, phase: "active", room: "1002", roomName: "Film gecesi", sinceMs: null };
     case "call":
     case "music":
     case "music-pick":
     case "call-home":
     case "overlay":
     case "menu":
-      return { ...call, phase: "active", members: [person(friends[0])], sinceMs: Date.now() - 754_000, host: friends[0].id };
+      return { ...call, phase: "active", members: [person(friends[0])], sinceMs: Date.now() - 754_000, host: friends[0].id, canModerate: false };
     case "group":
     case "host":
       return {
@@ -86,9 +130,60 @@ function callFor(scene: string): AppState["call"] {
   }
 }
 
+const inRoom = scene === "room-call";
+const member = (f: { id: string; name: string }, role: Role | null, online: boolean, here = false) => ({
+  id: f.id,
+  name: f.name,
+  role,
+  online,
+  here,
+  friend: f.id !== guest.id,
+});
+const rooms: Room[] = [
+  {
+    id: "1001",
+    name: "Akşam oyunu",
+    role: "moderator",
+    invitedBy: null,
+    members: [
+      member(friends[0], "owner", true, true),
+      member(me, "moderator", true, inRoom),
+      member(guest, "member", true, true),
+      member(friends[2], "member", false),
+    ],
+    invited: [member(friends[3], null, false)],
+    notify: true,
+    welcome: "Akşam 9'dan sonra burası oyun odası.\nKüfür serbest, toxic olmak yasak.",
+    unread: 3,
+  },
+  {
+    id: "1002",
+    name: "Film gecesi",
+    role: "owner",
+    invitedBy: null,
+    members: [member(me, "owner", true, scene === "room-alone"), member(friends[1], "member", true)],
+    invited: [],
+    notify: false,
+    welcome: "",
+    unread: 0,
+  },
+  {
+    id: "1003",
+    name: "Cuma CS",
+    role: null,
+    invitedBy: "Selin Yıldız",
+    members: [member(friends[1], "owner", true)],
+    invited: [],
+    notify: false,
+    welcome: "",
+    unread: 0,
+  },
+];
+
 const state: AppState = {
   me,
   contacts: scene === "empty" ? [] : friends,
+  rooms: scene === "empty" || scene === "alone" ? [] : rooms,
   call: callFor(scene),
   settings: {
     mic: null,
@@ -161,6 +256,12 @@ mockIPC(
         return devices;
       case "get_messages":
         return messages;
+      case "get_room_messages":
+        return (args as { room: string }).room === "1001" ? roomLines : [];
+      case "send_room_message":
+        roomLines.push(line("message", me, (args as { text: string }).text, 0));
+        setTimeout(() => emit("state-changed"));
+        return;
       case "send_message":
         messages.push({ key: `m${messages.length}`, fromMe: true, text: (args as { text: string }).text, atMs: Date.now() });
         return;

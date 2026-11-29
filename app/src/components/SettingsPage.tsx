@@ -283,7 +283,7 @@ const CORNERS: [Corner, string][] = [
   ["bottomRight", "Sağ alt"],
 ];
 
-function Group({ label, children }: { label: string; children: React.ReactNode }) {
+export function Group({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <section className="group">
       <h2>{label}</h2>
@@ -389,7 +389,7 @@ function MicTest({ inCall, toast }: { inCall: boolean; toast: (text: string) => 
   );
 }
 
-function Switch(props: { label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) {
+export function Switch(props: { label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
     <label className="switch-row">
       <span>

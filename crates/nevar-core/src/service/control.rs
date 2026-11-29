@@ -8,6 +8,11 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    room_chat::RoomMessage,
+    rooms::{Op, RoomId},
+};
+
 /// Upper bound for one message; anything larger is a broken or hostile peer.
 const MAX_MESSAGE: usize = 64 * 1024;
 
@@ -63,7 +68,20 @@ pub enum Control {
     /// off and you haven't touched it since (`!on`). You can always turn it back on yourself.
     /// From a silenced member to the host, `!on`: I turned my mic back on myself.
     Silence { call: CallId, on: bool },
+    // New in 0.6.
+    /// Changes to rooms we share. Sent in full on connecting, then as they happen.
+    Rooms { ops: Vec<Op> },
+    /// What I have of `room`'s chat, per author: send me what comes after.
+    RoomSync { room: RoomId, have: Vec<(EndpointId, u64)> },
+    /// Messages in rooms we share: new ones, or ones you asked for.
+    RoomMessages { messages: Vec<RoomMessage> },
 }
+
+/// Room messages per [`Control::RoomMessages`]: at the longest, still well under [`MAX_MESSAGE`].
+pub const ROOM_MESSAGES_PER_MESSAGE: usize = 16;
+
+/// Changes per [`Control::Rooms`] message, to stay well under [`MAX_MESSAGE`].
+pub const ROOM_OPS_PER_MESSAGE: usize = 100;
 
 pub async fn write(send: &mut SendStream, msg: &Control) -> Result<()> {
     let body = postcard::to_stdvec(msg)?;
@@ -72,7 +90,9 @@ pub async fn write(send: &mut SendStream, msg: &Control) -> Result<()> {
     Ok(())
 }
 
-pub async fn read(recv: &mut RecvStream) -> Result<Control> {
+/// Reads the next message. `None` for one we can't decode, probably because it comes
+/// from a newer nevar: it's skipped, and the connection carries on.
+pub async fn read(recv: &mut RecvStream) -> Result<Option<Control>> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -81,5 +101,5 @@ pub async fn read(recv: &mut RecvStream) -> Result<Control> {
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    Ok(postcard::from_bytes(&body)?)
+    Ok(postcard::from_bytes(&body).ok())
 }

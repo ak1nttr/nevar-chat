@@ -7,7 +7,8 @@ use std::str::FromStr;
 use nevar_core::{
     EndpointId,
     hotkeys::Hotkeys,
-    service::{AppState, CallStatsView, Event, MessageView, MicTestView, Service},
+    rooms::RoomId,
+    service::{AppState, CallStatsView, Event, MessageView, MicTestView, RoomLineView, Service},
     store::Settings,
 };
 use serde::Serialize;
@@ -26,6 +27,11 @@ fn err(e: anyhow::Error) -> String {
 
 fn parse_id(id: &str) -> CmdResult<EndpointId> {
     EndpointId::from_str(id).map_err(|_| "invalid ID".to_string())
+}
+
+/// Room IDs travel as strings: they don't fit in a JavaScript number.
+fn parse_room(room: &str) -> CmdResult<RoomId> {
+    room.parse().map_err(|_| "invalid room".to_string())
 }
 
 #[derive(Serialize)]
@@ -195,6 +201,80 @@ fn hang_up(service: State<Service>) {
 fn set_volume(service: State<Service>, id: String, volume: f32) -> CmdResult {
     service.set_volume(&parse_id(&id)?, volume);
     Ok(())
+}
+
+#[tauri::command]
+fn create_room(service: State<Service>, name: String, invite: Vec<String>) -> CmdResult<String> {
+    let invite = invite.iter().map(|id| parse_id(id)).collect::<CmdResult<Vec<_>>>()?;
+    service.create_room(&name, &invite).map(|room| room.to_string()).map_err(err)
+}
+
+#[tauri::command]
+fn invite_to_room(service: State<Service>, room: String, id: String) -> CmdResult {
+    service.invite_to_room(parse_room(&room)?, &parse_id(&id)?).map_err(err)
+}
+
+#[tauri::command]
+fn answer_room_invite(service: State<Service>, room: String, accept: bool) -> CmdResult {
+    service.answer_room_invite(parse_room(&room)?, accept).map_err(err)
+}
+
+#[tauri::command]
+fn remove_from_room(service: State<Service>, room: String, id: String) -> CmdResult {
+    service.remove_from_room(parse_room(&room)?, &parse_id(&id)?).map_err(err)
+}
+
+#[tauri::command]
+fn set_moderator(service: State<Service>, room: String, id: String, on: bool) -> CmdResult {
+    service.set_moderator(parse_room(&room)?, &parse_id(&id)?, on).map_err(err)
+}
+
+#[tauri::command]
+fn rename_room(service: State<Service>, room: String, name: String) -> CmdResult {
+    service.rename_room(parse_room(&room)?, &name).map_err(err)
+}
+
+#[tauri::command]
+fn leave_room(service: State<Service>, room: String) -> CmdResult {
+    service.leave_room(parse_room(&room)?).map_err(err)
+}
+
+#[tauri::command]
+fn delete_room(service: State<Service>, room: String) -> CmdResult {
+    service.delete_room(parse_room(&room)?).map_err(err)
+}
+
+/// Async: someone may already be there, which opens the mic and speakers.
+#[tauri::command]
+async fn join_room(service: State<'_, Service>, room: String) -> CmdResult {
+    service.join_room(parse_room(&room)?).map_err(err)
+}
+
+#[tauri::command]
+fn set_room_notify(service: State<Service>, room: String, on: bool) -> CmdResult {
+    service.set_room_notify(parse_room(&room)?, on);
+    Ok(())
+}
+
+#[tauri::command]
+fn send_room_message(service: State<Service>, room: String, text: String) -> CmdResult {
+    service.send_room_message(parse_room(&room)?, &text).map_err(err)
+}
+
+#[tauri::command]
+fn get_room_messages(service: State<Service>, room: String) -> CmdResult<Vec<RoomLineView>> {
+    Ok(service.room_messages(parse_room(&room)?))
+}
+
+#[tauri::command]
+fn mark_room_read(service: State<Service>, room: String) -> CmdResult {
+    service.mark_room_read(parse_room(&room)?);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_welcome(service: State<Service>, room: String, text: String) -> CmdResult {
+    service.set_welcome(parse_room(&room)?, &text).map_err(err)
 }
 
 #[tauri::command]
@@ -444,6 +524,20 @@ pub fn run() {
             overlay_menu_open,
             close_quick_menu,
             open_main,
+            create_room,
+            invite_to_room,
+            answer_room_invite,
+            remove_from_room,
+            set_moderator,
+            rename_room,
+            leave_room,
+            delete_room,
+            join_room,
+            set_room_notify,
+            send_room_message,
+            get_room_messages,
+            mark_room_read,
+            set_welcome,
         ])
         .build(tauri::generate_context!())
         .expect("error while building nevar")

@@ -16,6 +16,7 @@
   --hover: rgba(17, 17, 16, 0.05);
   --line: rgba(17, 17, 16, 0.1);
   --line-strong: rgba(17, 17, 16, 0.2);
+  --hairline: rgba(17, 17, 16, 0.07);
   --glass: rgba(250, 250, 247, 0.62);
 
   /* Text roles; --text2 stays above 4.5:1 on --bg. */
@@ -45,6 +46,7 @@
   --hover: rgba(237, 237, 234, 0.06);
   --line: rgba(237, 237, 234, 0.1);
   --line-strong: rgba(237, 237, 234, 0.22);
+  --hairline: rgba(237, 237, 234, 0.07);
   --glass: rgba(30, 30, 33, 0.55);
 
   --text: #ededea;
@@ -153,6 +155,7 @@ p {
 .settings-foot,
 .callbar-status,
 .add-hint,
+.room-here,
 .loading {
   font-family: var(--mono);
   font-size: 11px;
@@ -490,7 +493,7 @@ p {
 }
 
 .page-head {
-  padding: 26px 0 22px;
+  padding: 20px 0 18px;
 }
 
 .home .title {
@@ -515,34 +518,6 @@ p {
 .callout-actions {
   display: flex;
   gap: 6px;
-}
-
-/* Nobody around: drifting ASCII in a box, one line on top of it. */
-.quiet {
-  position: relative;
-  display: flex;
-  flex: none;
-  align-items: flex-end;
-  min-height: 104px;
-  margin-bottom: 10px;
-  overflow: hidden;
-}
-
-.quiet-field {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-}
-
-.quiet-text {
-  position: relative;
-  margin: 10px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  background: var(--bg);
-  font-size: 13px;
-  color: var(--text2);
 }
 
 .friends {
@@ -1598,8 +1573,19 @@ button.lane-name:hover,
   text-transform: uppercase;
 }
 
+/* A hairline where the speaker changes, so two people's messages never run together. */
+.msg {
+  padding: 2px 0;
+}
+
 .msg.first {
+  margin-top: 10px;
+}
+
+.msg.switched {
   margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
 }
 
 .msg-head {
@@ -2086,4 +2072,320 @@ html.overlay-window #root {
 
 .btn.danger-text {
   color: var(--warn);
+}
+
+/* ---------- rooms ---------- */
+
+
+
+
+.rooms-section {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  margin-bottom: 18px;
+}
+
+.rooms {
+  flex: none;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+}
+
+.room-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 0 8px 0 0;
+}
+
+.room-row + .room-row {
+  border-top: 1px solid var(--line);
+}
+
+.room-row:hover {
+  background: var(--hover);
+}
+
+.room-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 52px;
+  padding: 0 0 0 12px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.room-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.room-here {
+  overflow: hidden;
+  color: var(--text2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-row.busy .room-here {
+  color: var(--accent-text);
+}
+
+
+
+.row-note.role {
+  color: var(--text2);
+}
+
+.row-note.warn {
+  color: var(--warn);
+}
+
+.room-kicker {
+  margin-top: 18px;
+}
+
+.room-title {
+  display: block;
+  max-width: 100%;
+  margin-top: 10px;
+  overflow: hidden;
+  font-size: 40px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-title.editable {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: text;
+}
+
+.room-title.editable:hover {
+  text-decoration: underline dotted var(--line-strong);
+  text-underline-offset: 6px;
+}
+
+.title-input {
+  width: 100%;
+  height: 52px;
+  margin-top: 6px;
+  font-family: var(--title);
+  font-size: 32px;
+  font-weight: 300;
+  letter-spacing: -0.04em;
+}
+
+.room-enter {
+  display: flex;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.room-page .friends {
+  position: relative;
+}
+
+.row.member {
+  position: relative;
+  flex-wrap: wrap;
+}
+
+.member-menu {
+  display: flex;
+  flex-basis: 100%;
+  gap: 6px;
+  padding: 0 0 10px 18px;
+}
+
+.row.member:has(.member-menu) {
+  height: auto;
+  min-height: 46px;
+  padding-top: 8px;
+}
+
+.invite-list {
+  padding: 6px;
+}
+
+.invite-btn {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+}
+
+.room-foot {
+  display: flex;
+  padding: 22px 0 8px;
+}
+
+.room-foot .row.confirm {
+  flex: 1;
+  border-radius: 8px;
+}
+
+.link.danger-text {
+  color: var(--warn);
+  font-size: 13px;
+}
+
+.group > .input {
+  flex: none;
+}
+
+/* ---------- home tabs ---------- */
+
+/* Plain buttons in a tray, so they read as something to click. */
+.home-tabs {
+  flex: none;
+  margin-top: 8px;
+}
+
+.home-tabs button {
+  position: relative;
+  height: 32px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.tab-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-left: 6px;
+  vertical-align: 2px;
+  background: var(--text2);
+}
+
+.tab-dot.live {
+  background: var(--accent);
+}
+
+/* One quiet line where a list would be. */
+.empty-note {
+  flex: none;
+  margin: 0 0 10px 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text2);
+  text-transform: uppercase;
+}
+
+.empty-note.wide {
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.5;
+  text-transform: none;
+}
+
+.new-room {
+  width: 100%;
+  margin-top: 10px;
+  font: inherit;
+  text-align: left;
+  color: var(--text2);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.new-room:hover {
+  color: var(--text);
+}
+
+/* ---------- room channel ---------- */
+
+.voice-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.voice-who {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text2);
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.row-btn.live {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.row-btn.live:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.welcome {
+  margin: 14px 0 6px;
+  padding: 12px 14px;
+}
+
+.welcome-label {
+  margin-bottom: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text2);
+  text-transform: uppercase;
+}
+
+.welcome-text {
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.welcome .link {
+  font-size: 13px;
+  color: var(--text2);
+}
+
+.happening {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text2);
+  text-transform: uppercase;
+}
+
+.happening-time {
+  color: var(--faint);
+}
+
+.welcome-input {
+  height: auto;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.room-unread {
+  flex: none;
 }

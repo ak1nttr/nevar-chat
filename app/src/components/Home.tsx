@@ -4,17 +4,24 @@ import { Ambient } from "./Ambient";
 import { Loader, Rolling } from "./Bits";
 import { Icon } from "./Icon";
 import { TopBar } from "./Mark";
-import { Quiet } from "./Quiet";
+import { RoomList } from "./Rooms";
 
 interface Props {
   state: AppState;
   onSettings: () => void;
   onChat: (id: string) => void;
+  onRoom: (id: string) => void;
+  onNewRoom: () => void;
+  /** Which half is showing; kept by the app so coming back lands on the same one. */
+  tab: HomeTab;
+  onTab: (tab: HomeTab) => void;
   toast: (text: string) => void;
 }
 
-/** The page you see when not in a call: your friends, who can be called, and your code. */
-export function Home({ state, onSettings, onChat, toast }: Props) {
+export type HomeTab = "friends" | "rooms";
+
+/** The page you see when not in a call: friends or rooms, one at a time, and your code. */
+export function Home({ state, onSettings, onChat, onRoom, onNewRoom, tab, onTab, toast }: Props) {
   const { me, contacts } = state;
   const byName = (a: Contact, b: Contact) => a.name.localeCompare(b.name, "tr");
   const friends = contacts.filter((c) => c.state === "friend");
@@ -23,6 +30,11 @@ export function Home({ state, onSettings, onChat, toast }: Props) {
   const incoming = contacts.filter((c) => c.state === "incoming");
   const outgoing = contacts.filter((c) => c.state === "outgoing").sort(byName);
   const run = (p: Promise<unknown>) => p.catch((e) => toast(describeError(e)));
+  // Something waiting on the tab that isn't showing gets a dot.
+  const friendsNews = incoming.length > 0 || friends.some((c) => c.unread > 0);
+  const roomsLive = state.rooms.some((r) => r.role != null && r.members.some((m) => m.here && m.id !== me.id));
+  const roomsNews = state.rooms.some((r) => r.role == null) || roomsLive;
+  const inRooms = new Set(state.rooms.flatMap((r) => r.members.filter((m) => m.here).map((m) => m.id))).size;
 
   return (
     <main className="screen home">
@@ -34,12 +46,40 @@ export function Home({ state, onSettings, onChat, toast }: Props) {
       </TopBar>
 
       <div className="home-body">
+        <nav className="segmented home-tabs" role="tablist" aria-label="Ana sayfa">
+          {(
+            [
+              ["friends", "Giriş", friendsNews, false],
+              ["rooms", "Odalar", roomsNews, roomsLive],
+            ] as [HomeTab, string, boolean, boolean][]
+          ).map(([key, label, news, live]) => (
+            <button
+              key={key}
+              role="tab"
+              aria-selected={tab === key}
+              className={tab === key ? "selected" : ""}
+              onClick={() => onTab(key)}
+            >
+              {label}
+              {tab !== key && news && <span className={live ? "tab-dot live" : "tab-dot"} aria-label="yeni" />}
+            </button>
+          ))}
+        </nav>
+
         <header className="page-head">
           <p className="kicker">
             {me.online ? (
               <>
                 <span className="dot on" />
-                bağlı · <Rolling className="num" text={String(online.length)} /> çevrimiçi
+                {tab === "friends" ? (
+                  <>
+                    bağlı · <Rolling className="num" text={String(online.length)} /> çevrimiçi
+                  </>
+                ) : (
+                  <>
+                    bağlı · <Rolling className="num" text={String(inRooms)} /> kişi odada
+                  </>
+                )}
               </>
             ) : (
               <>
@@ -48,8 +88,13 @@ export function Home({ state, onSettings, onChat, toast }: Props) {
               </>
             )}
           </p>
-          <h1 className="title">Arkadaşlar</h1>
+          <h1 className="title">{tab === "friends" ? "Arkadaşlar" : "Odalar"}</h1>
         </header>
+
+        {tab === "rooms" ? (
+          <RoomList state={state} run={run} onOpen={onRoom} onNew={onNewRoom} />
+        ) : (
+          <>
 
         {incoming.map((c) => (
           <div className="callout glass" key={c.id}>
@@ -67,10 +112,14 @@ export function Home({ state, onSettings, onChat, toast }: Props) {
           </div>
         ))}
 
-        {me.online && friends.length > 0 && online.length === 0 && <Quiet>Şu an kimse çevrimiçi değil.</Quiet>}
+        {me.online && friends.length > 0 && online.length === 0 && (
+          <p className="empty-note">şu an kimse çevrimiçi değil</p>
+        )}
 
         {friends.length + outgoing.length === 0 ? (
-          <Quiet>Henüz arkadaşın yok. Aşağıdaki kodunu bir arkadaşına gönder, onun kodunu da buraya yapıştır.</Quiet>
+          <p className="empty-note wide">
+            Henüz arkadaşın yok. Aşağıdaki kodunu bir arkadaşına gönder, onun kodunu da buraya yapıştır.
+          </p>
         ) : (
           <ul className="friends glass">
             {[...online, ...offline].map((c) => (
@@ -102,6 +151,8 @@ export function Home({ state, onSettings, onChat, toast }: Props) {
         )}
 
         <AddFriend toast={toast} />
+          </>
+        )}
       </div>
 
       <MyCode id={me.id} />
@@ -153,6 +204,10 @@ function FriendRow({ contact: c, inCall, callBusy, run, onChat }: FriendRowProps
       </button>
       {c.online && c.inCall ? (
         <span className="row-note busy">görüşmede</span>
+      ) : !c.online && c.outdated ? (
+        <span className="row-note warn" title="Eski bir nevar kullanıyor; güncelleyince konuşabilirsiniz">
+          eski sürüm
+        </span>
       ) : !c.online ? (
         <span className="row-note">çevrimdışı</span>
       ) : null}

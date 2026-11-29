@@ -29,7 +29,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use iroh::endpoint::{Connection, RecvStream, SendStream, Side};
+use iroh::{
+    SecretKey,
+    endpoint::{Connection, RecvStream, SendStream, Side},
+};
 use serde::Serialize;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tracing::{debug, info, warn};
@@ -49,7 +52,11 @@ use crate::{
     },
     voice::{AudioDevices, Call, Controls},
 };
-use control::{CallId, Control, Member, Relation};
+use crate::{
+    room_chat::{Happening, Line, RoomChatStore, RoomChats, RoomMessage},
+    rooms::{self, Change, Op, RoomId, RoomState, Role},
+};
+use control::{CallId, Control, Member, ROOM_MESSAGES_PER_MESSAGE, ROOM_OPS_PER_MESSAGE, Relation};
 
 /// How often we try to reach friends who aren't connected.
 const DIAL_INTERVAL: Duration = Duration::from_secs(10);
@@ -61,6 +68,12 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// QUIC close code for a connection dropped because a better duplicate exists.
 const CLOSE_DUPLICATE: u32 = 1;
 const CLOSE_NOT_FRIENDS: u32 = 2;
+/// They run a nevar too old to talk to.
+const CLOSE_OUTDATED: u32 = 3;
+/// Room messages younger than this get a notice when they arrive; older ones are a backlog.
+const RECENT_MS: u64 = 2 * 60 * 1000;
+/// Most people talking in one room at once; it's a mesh, like calls.
+pub const MAX_ROOM_VOICES: usize = 10;
 const MAX_NAME_LEN: usize = 32;
 
 /// Something the UI should react to.
@@ -92,6 +105,16 @@ pub enum Notice {
     /// A text message arrived. `from` is their friend code, so the UI can tell
     /// whether that chat is already open.
     Message { from: String, name: String, text: String },
+    /// `by` invited us into a room.
+    RoomInvite { room: String, name: String, by: String },
+    /// Someone who manages the room took us out of it.
+    RoomRemoved { name: String },
+    /// Its owner deleted the room.
+    RoomDeleted { name: String },
+    /// `who` wrote in a room's chat.
+    RoomMessage { room: String, name: String, who: String, text: String },
+    /// `who` went into a room we asked to hear about.
+    RoomEntered { room: String, name: String, who: String },
     Error { message: String },
 }
 
@@ -101,6 +124,8 @@ pub enum Notice {
 pub struct AppState {
     pub me: Me,
     pub contacts: Vec<ContactView>,
+    /// Rooms we're in or invited to, by name.
+    pub rooms: Vec<RoomView>,
     pub call: Option<CallView>,
     pub settings: Settings,
     pub muted: bool,
@@ -128,6 +153,59 @@ pub struct ContactView {
     pub in_call: bool,
     /// Messages from them not read yet.
     pub unread: u32,
+    /// They tried to reach us with a nevar too old to talk to.
+    pub outdated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomView {
+    /// A number too big for JavaScript, so a string.
+    pub id: String,
+    pub name: String,
+    /// `None` while we're only invited.
+    pub role: Option<Role>,
+    /// Who invited us, while we haven't answered.
+    pub invited_by: Option<String>,
+    /// Owner first, then moderators, then everyone else, by name.
+    pub members: Vec<RoomMemberView>,
+    /// Invited and not answered yet.
+    pub invited: Vec<RoomMemberView>,
+    /// We get a notification when someone goes in.
+    pub notify: bool,
+    /// What everyone sees at the top of the chat; empty for none.
+    pub welcome: String,
+    /// Chat messages not read yet.
+    pub unread: u32,
+}
+
+/// One line of a room's chat: a message, or someone coming or going.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomLineView {
+    /// Unique within the room.
+    pub key: String,
+    /// "message", "joined", "left" or "removed".
+    pub kind: &'static str,
+    /// We wrote it, or it's about us.
+    pub from_me: bool,
+    pub author_id: String,
+    pub author: String,
+    pub text: String,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomMemberView {
+    pub id: String,
+    pub name: String,
+    pub role: Option<Role>,
+    pub online: bool,
+    /// In the room's voice right now.
+    pub here: bool,
+    /// One of our friends.
+    pub friend: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,8 +253,13 @@ pub struct CallView {
     pub since_ms: Option<u64>,
     /// The app whose sound we share into the call, if any.
     pub sharing: Option<String>,
-    /// Friend code of whoever runs the call (may be us), once known.
+    /// Friend code of whoever runs the call (may be us), once known. In a room, its owner.
     pub host: Option<String>,
+    /// We may silence people or take them out: we host the call, or manage the room.
+    pub can_moderate: bool,
+    /// The room this is the voice of.
+    pub room: Option<String>,
+    pub room_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -232,6 +315,9 @@ struct Ring {
 /// The call we're in, from our side.
 struct GroupCall {
     id: CallId,
+    /// The room whose voice this is: then `id` is the room's ID, and the call doesn't
+    /// end when everyone else leaves.
+    room: Option<RoomId>,
     /// Us.
     me: EndpointId,
     /// Who may take people out or silence them. `None` until a member tells us.
@@ -277,6 +363,7 @@ impl GroupCall {
     fn new(id: CallId, me: EndpointId, host: Option<EndpointId>) -> Self {
         Self {
             id,
+            room: None,
             me,
             host,
             silenced: HashSet::new(),
@@ -289,9 +376,9 @@ impl GroupCall {
         }
     }
 
-    /// Nobody in it and nobody on the way: the call is over.
+    /// Nobody in it and nobody on the way: the call is over. A room's never is.
     fn is_empty(&self) -> bool {
-        self.members.is_empty() && self.ringing.is_empty() && self.connecting.is_empty()
+        self.room.is_none() && self.members.is_empty() && self.ringing.is_empty() && self.connecting.is_empty()
     }
 
     fn involves(&self, id: &EndpointId) -> bool {
@@ -307,6 +394,12 @@ impl GroupCall {
         self.silenced.remove(id);
         if let Some(audio) = &self.audio {
             audio.remove_peer(id);
+        }
+        // Alone in a room: let go of the mic and speakers until someone comes.
+        if self.room.is_some() && self.members.is_empty() {
+            self.audio = None;
+            self.music = None;
+            self.since = None;
         }
         // The host left: everyone still here picks the same successor.
         if self.host == Some(*id) {
@@ -355,8 +448,8 @@ impl CallSlot {
 /// A live connection to one peer.
 struct Peer {
     conn: Connection,
-    /// They told us they're in a call.
-    in_call: bool,
+    /// The call or room they told us they're in.
+    call: Option<CallId>,
     tx: mpsc::UnboundedSender<Control>,
     tasks: [JoinHandle<()>; 2],
 }
@@ -383,6 +476,10 @@ pub enum AudioMode {
 
 struct Inner {
     node: Node,
+    /// Our identity, for signing room changes.
+    key: SecretKey,
+    /// Peers who reached us with an old nevar, until they come back with a new one.
+    outdated: Mutex<HashSet<EndpointId>>,
     store: Store,
     stored: Mutex<Stored>,
     peers: Mutex<HashMap<EndpointId, Peer>>,
@@ -392,6 +489,9 @@ struct Inner {
     history_store: HistoryStore,
     /// Taken on its own, never together with another lock.
     history: Mutex<History>,
+    room_chat_store: RoomChatStore,
+    /// Taken on its own, never together with another lock.
+    room_chats: Mutex<RoomChats>,
     /// Mic and speakers open for a mic test, outside any call. Taken on its own.
     mic_test: Mutex<Option<Call>>,
     /// The call whose host turned our mic off, until we or they turn it back on.
@@ -444,12 +544,19 @@ impl Service {
             warn!("message history unreadable, starting fresh: {e:#}");
             History::default()
         });
-        let node = Node::bind(key).await?;
+        let room_chat_store = RoomChatStore::new(data_dir);
+        let room_chats = room_chat_store.load().unwrap_or_else(|e| {
+            warn!("room messages unreadable, starting fresh: {e:#}");
+            RoomChats::default()
+        });
+        let node = Node::bind(key.clone()).await?;
         let controls = Arc::new(Controls::default());
         let ptt = ptt::PushToTalk::start(controls.clone());
 
         let service = Self(Arc::new(Inner {
             node,
+            key,
+            outdated: Mutex::default(),
             store,
             stored: Mutex::new(stored),
             peers: Mutex::default(),
@@ -457,6 +564,8 @@ impl Service {
             guests: Mutex::default(),
             history_store,
             history: Mutex::new(history),
+            room_chat_store,
+            room_chats: Mutex::new(room_chats),
             mic_test: Mutex::new(None),
             silenced_in: Mutex::new(None),
             call: Mutex::new(CallSlot::Idle),
@@ -497,8 +606,15 @@ impl Service {
             let history = self.0.history.lock().unwrap();
             history.chats.iter().map(|(id, c)| (*id, c.unread)).collect()
         };
+        let outdated = self.0.outdated.lock().unwrap().clone();
+        let room_unread: HashMap<RoomId, u32> = {
+            let chats = self.0.room_chats.lock().unwrap();
+            chats.rooms.iter().map(|(id, c)| (*id, c.unread)).collect()
+        };
+        let me = self.0.node.id();
         let stored = self.0.stored.lock().unwrap();
         let peers = self.0.peers.lock().unwrap();
+        let my_call = self.0.call.lock().unwrap().call_id();
         let contacts = stored
             .contacts
             .iter()
@@ -508,11 +624,61 @@ impl Service {
                 name: c.name.clone(),
                 state: c.state,
                 online: c.state == ContactState::Friend && peers.contains_key(id),
-                in_call: c.state == ContactState::Friend && peers.get(id).is_some_and(|p| p.in_call),
+                in_call: c.state == ContactState::Friend && peers.get(id).is_some_and(|p| p.call.is_some()),
                 unread: unread.get(id).copied().unwrap_or(0),
+                outdated: outdated.contains(id),
             })
             .collect();
+
+        let name_of = |id: &EndpointId, room: &RoomState| {
+            if *id == me {
+                return stored.name.clone();
+            }
+            stored
+                .contacts
+                .get(id)
+                .map(|c| c.name.clone())
+                .or_else(|| stored.names.get(id).cloned())
+                .or_else(|| room.names.get(id).cloned())
+                .unwrap_or_else(|| id.fmt_short().to_string())
+        };
+        let mut rooms: Vec<RoomView> = stored
+            .rooms
+            .states()
+            .filter(|r| r.is_member(&me) || r.is_invited(&me))
+            .map(|r| {
+                let view = |id: &EndpointId| RoomMemberView {
+                    id: id.to_string(),
+                    name: name_of(id, &r),
+                    role: r.role(id),
+                    online: *id == me || peers.contains_key(id),
+                    here: if *id == me {
+                        my_call == Some(r.id)
+                    } else {
+                        r.is_member(id) && peers.get(id).is_some_and(|p| p.call == Some(r.id))
+                    },
+                    friend: stored.contacts.get(id).is_some_and(|c| c.state == ContactState::Friend),
+                };
+                let mut members: Vec<_> = r.members.keys().map(view).collect();
+                members.sort_by(|a, b| (a.role, a.name.to_lowercase()).cmp(&(b.role, b.name.to_lowercase())));
+                let mut invited: Vec<_> = r.invited.keys().map(view).collect();
+                invited.sort_by_key(|m| m.name.to_lowercase());
+                RoomView {
+                    id: r.id.to_string(),
+                    name: r.name.clone(),
+                    role: r.role(&me),
+                    invited_by: r.invited.get(&me).map(|by| name_of(by, &r)),
+                    members,
+                    invited,
+                    notify: stored.rooms.notify.contains(&r.id),
+                    welcome: r.welcome.clone(),
+                    unread: room_unread.get(&r.id).copied().unwrap_or(0),
+                }
+            })
+            .collect();
+        rooms.sort_by_key(|r| r.name.to_lowercase());
         drop(peers);
+        let room_of_call = |call: CallId| stored.rooms.state(call).filter(|r| r.is_member(&me));
 
         let call = {
             let slot = self.0.call.lock().unwrap();
@@ -526,7 +692,9 @@ impl Service {
                     .contacts
                     .get(id)
                     .map(|c| c.name.clone())
+                    .or_else(|| stored.names.get(id).cloned())
                     .or_else(|| guests.get(id).cloned())
+                    .or_else(|| stored.rooms.states().find_map(|r| r.names.get(id).cloned()))
                     .unwrap_or_else(|| id.fmt_short().to_string()),
             };
             match &*slot {
@@ -549,12 +717,17 @@ impl Service {
                     since_ms: None,
                     sharing: None,
                     host: None,
+                    can_moderate: false,
+                    room: None,
+                    room_name: room_of_call(r.call).map(|r| r.name),
                 }),
                 CallSlot::InCall(g) => {
                     let mut ringing: Vec<_> = g.ringing.iter().collect();
                     ringing.sort_by_key(|(_, since)| **since);
+                    let room = g.room.and_then(room_of_call);
+                    let phase = if g.members.is_empty() && room.is_none() { CallPhase::Outgoing } else { CallPhase::Active };
                     Some(CallView {
-                        phase: if g.members.is_empty() { CallPhase::Outgoing } else { CallPhase::Active },
+                        phase,
                         caller: None,
                         members: g
                             .members
@@ -564,7 +737,16 @@ impl Service {
                         ringing: ringing.into_iter().map(|(id, _)| person(id)).collect(),
                         since_ms: g.since.map(unix_ms),
                         sharing: g.music.as_ref().map(|m| m.name.clone()),
-                        host: g.host.map(|h| h.to_string()),
+                        host: match &room {
+                            Some(r) => Some(r.owner.to_string()),
+                            None => g.host.map(|h| h.to_string()),
+                        },
+                        can_moderate: match &room {
+                            Some(r) => r.manages(&me),
+                            None => g.host == Some(me),
+                        },
+                        room: room.as_ref().map(|r| r.id.to_string()),
+                        room_name: room.map(|r| r.name),
                     })
                 }
             }
@@ -577,6 +759,7 @@ impl Service {
                 online: self.0.online.load(Ordering::Relaxed),
             },
             contacts,
+            rooms,
             call,
             settings: stored.settings.clone(),
             muted: self.0.controls.muted(),
@@ -916,6 +1099,19 @@ impl Service {
             self.set_contact_state(id, None);
         }
 
+        // In a room with us: stay connected whatever else we are to each other.
+        if self.shares_room(&id) {
+            if new_state.is_none() {
+                let known = self.0.stored.lock().unwrap().names.get(&id) == Some(&name);
+                if !known {
+                    let name = name.clone();
+                    self.update_stored(|s| {
+                        s.names.insert(id, name);
+                    });
+                }
+            }
+            keep_connection = true;
+        }
         // Someone in our call who isn't a friend: keep talking for the length of the call.
         if !keep_connection && new_state.is_none() && self.is_call_guest(&id, their_call) {
             self.0.guests.lock().unwrap().insert(id, name.clone());
@@ -1013,6 +1209,529 @@ impl Service {
         self.changed();
     }
 
+    // ----- rooms -----
+
+    /// Creates a room and invites `invite` (our friends) into it.
+    pub fn create_room(&self, name: &str, invite: &[EndpointId]) -> Result<RoomId> {
+        let Some(name) = rooms::clean_room_name(name) else { bail!("room name can't be empty") };
+        let room = new_call_id();
+        self.change_room(room, Change::Create { name })?;
+        for who in invite {
+            if let Err(e) = self.invite_to_room(room, who) {
+                warn!("couldn't invite into a new room: {e:#}");
+            }
+        }
+        Ok(room)
+    }
+
+    /// As owner or moderator: invites a friend. They're in once they accept.
+    pub fn invite_to_room(&self, room: RoomId, who: &EndpointId) -> Result<()> {
+        if self.contact_state(who) != Some(ContactState::Friend) {
+            bail!("you can only invite friends");
+        }
+        let name = self.display_name(who);
+        self.change_room(room, Change::Invite { who: *who, name })
+    }
+
+    pub fn answer_room_invite(&self, room: RoomId, accept: bool) -> Result<()> {
+        self.change_room(room, if accept { Change::Accept } else { Change::Leave })
+    }
+
+    /// As owner or moderator: takes `who` out of the room (not just its voice).
+    pub fn remove_from_room(&self, room: RoomId, who: &EndpointId) -> Result<()> {
+        self.change_room(room, Change::Remove { who: *who })
+    }
+
+    /// As owner: makes a member a moderator, or a plain member again.
+    pub fn set_moderator(&self, room: RoomId, who: &EndpointId, on: bool) -> Result<()> {
+        self.change_room(room, Change::Moderator { who: *who, on })
+    }
+
+    pub fn rename_room(&self, room: RoomId, name: &str) -> Result<()> {
+        let Some(name) = rooms::clean_room_name(name) else { bail!("room name can't be empty") };
+        self.change_room(room, Change::Rename { name })
+    }
+
+    /// Leaves the room for good; someone who manages it can invite us back.
+    pub fn leave_room(&self, room: RoomId) -> Result<()> {
+        self.change_room(room, Change::Leave)
+    }
+
+    /// As owner: deletes the room for everyone.
+    pub fn delete_room(&self, room: RoomId) -> Result<()> {
+        self.change_room(room, Change::Delete)
+    }
+
+    /// Whether to get a notification when someone goes into `room` while we're not in it.
+    pub fn set_room_notify(&self, room: RoomId, on: bool) {
+        self.update_stored(|s| {
+            if on {
+                s.rooms.notify.insert(room);
+            } else {
+                s.rooms.notify.remove(&room);
+            }
+        });
+    }
+
+    /// Goes into the room's voice, talking with whoever is there. Leave with [`Service::hang_up`].
+    pub fn join_room(&self, room: RoomId) -> Result<()> {
+        let me = self.0.node.id();
+        let Some(state) = self.room_state(room).filter(|r| r.is_member(&me)) else { bail!("you're not in that room") };
+        let here: Vec<EndpointId> = {
+            let peers = self.0.peers.lock().unwrap();
+            state.members.keys().filter(|id| peers.get(*id).is_some_and(|p| p.call == Some(room))).copied().collect()
+        };
+        if here.len() >= MAX_ROOM_VOICES {
+            bail!("the room is full");
+        }
+        {
+            let mut slot = self.0.call.lock().unwrap();
+            match &*slot {
+                CallSlot::InCall(g) if g.id == room => return Ok(()),
+                CallSlot::Idle => {}
+                _ => bail!("leave the call you're in first"),
+            }
+            let mut g = GroupCall::new(room, me, None);
+            g.room = Some(room);
+            *slot = CallSlot::InCall(g);
+        }
+        // Telling everyone where we are is what lets the others in the room find us too.
+        self.broadcast_hello();
+        for id in here {
+            self.reach(room, id);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Rooms we own or moderate.
+    fn managed_rooms(&self) -> HashSet<RoomId> {
+        let me = self.0.node.id();
+        self.0.stored.lock().unwrap().rooms.states().filter(|r| r.manages(&me)).map(|r| r.id).collect()
+    }
+
+    fn room_state(&self, room: RoomId) -> Option<RoomState> {
+        self.0.stored.lock().unwrap().rooms.state(room)
+    }
+
+    /// Whether we're both members of some room.
+    fn shares_room(&self, id: &EndpointId) -> bool {
+        let me = self.0.node.id();
+        self.0.stored.lock().unwrap().rooms.states().any(|r| r.is_member(&me) && r.is_member(id))
+    }
+
+    /// Everyone in a room with us, for keeping connections open.
+    fn roommates(&self) -> HashSet<EndpointId> {
+        let me = self.0.node.id();
+        let stored = self.0.stored.lock().unwrap();
+        stored
+            .rooms
+            .states()
+            .filter(|r| r.is_member(&me))
+            .flat_map(|r| r.members.into_keys())
+            .filter(|id| *id != me)
+            .collect()
+    }
+
+    /// Makes a change of our own to a room, saves it and tells everyone it concerns.
+    fn change_room(&self, room: RoomId, change: Change) -> Result<()> {
+        let me = self.0.node.id();
+        let mut before = None;
+        let mut op = None;
+        self.update_stored(|s| {
+            before = s.rooms.state(room);
+            op = s.rooms.change(&self.0.key, room, change);
+        });
+        let Some(op) = op else { bail!("you can't do that in this room") };
+        // Someone new to the room needs all of it, not just this change.
+        let newcomer = match &op.change {
+            Change::Invite { who, .. } => Some(*who),
+            _ => None,
+        };
+        self.spread_room_ops(&[op], newcomer);
+        if let Some(who) = newcomer {
+            self.send_rooms(who);
+        }
+        self.after_room_change(room, before, &me);
+        Ok(())
+    }
+
+    /// Sends room changes to everyone connected whom the room concerns, except `except`.
+    fn spread_room_ops(&self, ops: &[Op], except: Option<EndpointId>) {
+        let me = self.0.node.id();
+        let rooms: HashSet<RoomId> = ops.iter().map(|o| o.room).collect();
+        let concerned: HashSet<EndpointId> = {
+            let stored = self.0.stored.lock().unwrap();
+            rooms.iter().filter_map(|r| stored.rooms.state(*r)).flat_map(|r| r.everyone).collect()
+        };
+        let connected: Vec<EndpointId> = self.0.peers.lock().unwrap().keys().copied().collect();
+        for id in connected {
+            if id != me && Some(id) != except && concerned.contains(&id) {
+                for chunk in ops.chunks(ROOM_OPS_PER_MESSAGE) {
+                    self.send(&id, Control::Rooms { ops: chunk.to_vec() });
+                }
+            }
+        }
+    }
+
+    /// Sends a peer who just connected everything about the rooms they're part of.
+    fn send_rooms(&self, to: EndpointId) {
+        let ops: Vec<Op> = {
+            let stored = self.0.stored.lock().unwrap();
+            stored
+                .rooms
+                .logs
+                .values()
+                .filter(|log| log.state().is_some_and(|r| r.everyone.contains(&to)))
+                .flat_map(|log| log.ops().iter().cloned())
+                .collect()
+        };
+        for chunk in ops.chunks(ROOM_OPS_PER_MESSAGE) {
+            self.send(&to, Control::Rooms { ops: chunk.to_vec() });
+        }
+    }
+
+    fn on_room_ops(&self, from: EndpointId, ops: Vec<Op>) {
+        let me = self.0.node.id();
+        let mut before = HashMap::new();
+        let fresh = {
+            let mut stored = self.0.stored.lock().unwrap();
+            for op in &ops {
+                before.entry(op.room).or_insert_with(|| stored.rooms.state(op.room));
+            }
+            stored.rooms.merge(&me, ops)
+        };
+        // Most of the time it's all old news (we swap everything on connecting).
+        if fresh.is_empty() {
+            return;
+        }
+        self.update_stored(|_| {});
+        // Pass them on, so people who weren't connected to the author hear too.
+        self.spread_room_ops(&fresh, Some(from));
+        let rooms: HashSet<RoomId> = fresh.iter().map(|o| o.room).collect();
+        for room in rooms {
+            self.after_room_change(room, before.remove(&room).flatten(), &me);
+        }
+    }
+
+    /// Reacts to a room changing: tells the user what it means for them, leaves its voice
+    /// if we're no longer in it, and reaches new members.
+    fn after_room_change(&self, room: RoomId, before: Option<RoomState>, me: &EndpointId) {
+        let Some(after) = self.room_state(room) else { return };
+        let was_member = before.as_ref().is_some_and(|r| r.is_member(me));
+        if let Some(before) = &before {
+            self.note_comings_and_goings(before, &after);
+        }
+        // Just got in: catch up on what was said before we came.
+        if !was_member && after.is_member(me) {
+            let connected: Vec<EndpointId> = self.0.peers.lock().unwrap().keys().copied().collect();
+            for id in connected.into_iter().filter(|id| after.is_member(id)) {
+                self.ask_for_room_messages(id, &[room]);
+            }
+        }
+        let was_invited = before.as_ref().is_some_and(|r| r.is_invited(me));
+        if after.is_invited(me) && !was_invited {
+            let by = after.invited.get(me).copied();
+            let by = by.map_or_else(String::new, |by| self.display_name(&by));
+            self.notice(Notice::RoomInvite { room: room.to_string(), name: after.name.clone(), by });
+        }
+        if was_member && !after.is_member(me) {
+            if after.deleted {
+                if after.owner != *me {
+                    self.notice(Notice::RoomDeleted { name: after.name.clone() });
+                }
+            } else if !self.left_ourselves(room, me) {
+                self.notice(Notice::RoomRemoved { name: after.name.clone() });
+            }
+            let in_it = self.0.call.lock().unwrap().group(room).is_some();
+            if in_it {
+                self.hang_up();
+            }
+        }
+        // People no longer in the room also leave its voice.
+        if let Some(before) = &before {
+            for gone in before.members.keys().filter(|id| *id != me && !after.is_member(id)) {
+                let in_voice = self.0.call.lock().unwrap().group(room).is_some_and(|g| g.involves(gone));
+                if in_voice {
+                    self.leave_with(gone);
+                }
+            }
+        }
+        // Newcomers: connect now instead of at the next dial round.
+        if after.is_member(me) {
+            let connected: HashSet<EndpointId> = self.0.peers.lock().unwrap().keys().copied().collect();
+            for id in after.members.keys().filter(|id| *id != me && !connected.contains(*id)) {
+                self.0.rt.spawn(self.clone().dial(*id));
+            }
+        }
+        self.changed();
+    }
+
+    /// Whether the change that took us out of `room` was our own (leaving, or declining).
+    fn left_ourselves(&self, room: RoomId, me: &EndpointId) -> bool {
+        let stored = self.0.stored.lock().unwrap();
+        let Some(log) = stored.rooms.logs.get(&room) else { return false };
+        log.ops()
+            .iter()
+            .rev()
+            .find(|o| match &o.change {
+                Change::Leave => o.author == *me,
+                Change::Remove { who } => who == me,
+                _ => false,
+            })
+            .is_some_and(|o| o.author == *me && o.change == Change::Leave)
+    }
+
+    /// Someone told us where they are now (`Hello`). Reaches them if they came into
+    /// the room we're in, or notifies us if we asked to hear about that room.
+    fn on_whereabouts(&self, from: EndpointId, before: Option<CallId>, now: Option<CallId>) {
+        if before == now {
+            return;
+        }
+        let Some(room) = now else { return };
+        let me = self.0.node.id();
+        let Some(state) = self.room_state(room).filter(|r| r.is_member(&me) && r.is_member(&from)) else { return };
+        let ours = self.0.call.lock().unwrap().group(room).map(|g| g.involves(&from));
+        match ours {
+            Some(false) => self.reach(room, from),
+            Some(true) => {}
+            None => {
+                let notify = self.0.stored.lock().unwrap().rooms.notify.contains(&room);
+                if notify {
+                    self.notice(Notice::RoomEntered {
+                        room: room.to_string(),
+                        name: state.name,
+                        who: self.display_name(&from),
+                    });
+                }
+            }
+        }
+    }
+
+    // ----- room chat -----
+
+    /// Writes in a room's chat. Members who are online get it now, the rest from
+    /// whoever has it when they come online.
+    pub fn send_room_message(&self, room: RoomId, text: &str) -> Result<()> {
+        let me = self.0.node.id();
+        if !self.room_state(room).is_some_and(|r| r.is_member(&me)) {
+            bail!("you're not in that room");
+        }
+        let Some(text) = chat::clean_text(text) else { bail!("message is empty") };
+        let mut message = None;
+        self.update_room_chats(|c| {
+            message = Some(c.write(&self.0.key, room, unix_ms(SystemTime::now()), text));
+            true
+        });
+        if let Some(message) = message {
+            self.spread_room_messages(room, vec![message], None);
+        }
+        Ok(())
+    }
+
+    /// A room's chat, oldest first.
+    pub fn room_messages(&self, room: RoomId) -> Vec<RoomLineView> {
+        let me = self.0.node.id();
+        let lines: Vec<Line> = {
+            let chats = self.0.room_chats.lock().unwrap();
+            chats.rooms.get(&room).map(|c| c.lines.iter().cloned().collect()).unwrap_or_default()
+        };
+        lines
+            .into_iter()
+            .map(|line| match line {
+                Line::Message(m) => RoomLineView {
+                    key: format!("{}:{}", m.author.fmt_short(), m.seq),
+                    kind: "message",
+                    from_me: m.author == me,
+                    author_id: m.author.to_string(),
+                    author: if m.author == me { "Sen".into() } else { self.display_name(&m.author) },
+                    text: m.text,
+                    at_ms: m.at_ms,
+                },
+                Line::Happening { at_ms, what } => {
+                    let (kind, who) = match what {
+                        Happening::Joined { who } => ("joined", who),
+                        Happening::Left { who } => ("left", who),
+                        Happening::Removed { who } => ("removed", who),
+                    };
+                    RoomLineView {
+                        key: format!("{kind}:{}:{at_ms}", who.fmt_short()),
+                        kind,
+                        from_me: who == me,
+                        author_id: who.to_string(),
+                        author: if who == me { "Sen".into() } else { self.display_name(&who) },
+                        text: String::new(),
+                        at_ms,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The room's chat is open: nothing in it is unread anymore.
+    pub fn mark_room_read(&self, room: RoomId) {
+        self.update_room_chats(|c| c.mark_read(room));
+    }
+
+    /// As owner or moderator: the text at the top of the room's chat. Empty takes it down.
+    pub fn set_welcome(&self, room: RoomId, text: &str) -> Result<()> {
+        self.change_room(room, Change::Welcome { text: rooms::clean_welcome(text) })
+    }
+
+    /// Asks a roommate for whatever they have of our shared rooms' chats that we don't.
+    fn ask_for_room_messages(&self, to: EndpointId, rooms: &[RoomId]) {
+        for room in rooms {
+            let have = {
+                let chats = self.0.room_chats.lock().unwrap();
+                chats.rooms.get(room).map(|c| c.summary()).unwrap_or_default()
+            };
+            self.send(&to, Control::RoomSync { room: *room, have });
+        }
+    }
+
+    /// Rooms both we and `peer` are members of.
+    fn shared_rooms(&self, peer: &EndpointId) -> Vec<RoomId> {
+        let me = self.0.node.id();
+        let stored = self.0.stored.lock().unwrap();
+        stored.rooms.states().filter(|r| r.is_member(&me) && r.is_member(peer)).map(|r| r.id).collect()
+    }
+
+    fn on_room_sync(&self, from: EndpointId, room: RoomId, have: Vec<(EndpointId, u64)>) {
+        let me = self.0.node.id();
+        if !self.room_state(room).is_some_and(|r| r.is_member(&me) && r.is_member(&from)) {
+            return;
+        }
+        let missing = {
+            let chats = self.0.room_chats.lock().unwrap();
+            chats.rooms.get(&room).map(|c| c.missing_for(&have)).unwrap_or_default()
+        };
+        for chunk in missing.chunks(ROOM_MESSAGES_PER_MESSAGE) {
+            self.send(&from, Control::RoomMessages { messages: chunk.to_vec() });
+        }
+    }
+
+    fn on_room_messages(&self, from: EndpointId, messages: Vec<RoomMessage>) {
+        let me = self.0.node.id();
+        let mut fresh: Vec<RoomMessage> = Vec::new();
+        let mut states: HashMap<RoomId, Option<RoomState>> = HashMap::new();
+        for mut message in messages {
+            let state = states.entry(message.room).or_insert_with(|| self.room_state(message.room));
+            // Only from members, about rooms we're in, and really written by who it says.
+            let Some(state) = state.as_ref().filter(|r| r.is_member(&me)) else { continue };
+            if !state.is_member(&message.author) || !message.is_authentic() {
+                continue;
+            }
+            let Some(text) = chat::clean_text(&message.text) else { continue };
+            if text != message.text {
+                continue;
+            }
+            message.text = text;
+            fresh.push(message);
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        self.update_room_chats(|c| {
+            for m in fresh {
+                if c.receive(m.clone(), &me) {
+                    added.push(m);
+                }
+            }
+            !added.is_empty()
+        });
+        if added.is_empty() {
+            return;
+        }
+        // Tell the user about what was just said, not a backlog that came in on connecting.
+        let now = unix_ms(SystemTime::now());
+        let recent: Vec<&RoomMessage> =
+            added.iter().filter(|m| m.author != me && now.saturating_sub(m.at_ms) < RECENT_MS).collect();
+        for m in recent.iter().rev().take(3).rev() {
+            let name = states.get(&m.room).and_then(|s| s.as_ref()).map_or_else(String::new, |s| s.name.clone());
+            self.notice(Notice::RoomMessage {
+                room: m.room.to_string(),
+                name,
+                who: self.display_name(&m.author),
+                text: m.text.clone(),
+            });
+        }
+        // Pass them on to anyone in the room the sender might not reach.
+        let mut by_room: HashMap<RoomId, Vec<RoomMessage>> = HashMap::new();
+        for m in added {
+            by_room.entry(m.room).or_default().push(m);
+        }
+        for (room, messages) in by_room {
+            self.spread_room_messages(room, messages, Some(from));
+        }
+    }
+
+    /// Sends messages to every connected member of `room`, except `except`.
+    fn spread_room_messages(&self, room: RoomId, messages: Vec<RoomMessage>, except: Option<EndpointId>) {
+        let me = self.0.node.id();
+        let Some(state) = self.room_state(room) else { return };
+        let connected: Vec<EndpointId> = self.0.peers.lock().unwrap().keys().copied().collect();
+        for id in connected {
+            if id != me && Some(id) != except && state.is_member(&id) {
+                for chunk in messages.chunks(ROOM_MESSAGES_PER_MESSAGE) {
+                    self.send(&id, Control::RoomMessages { messages: chunk.to_vec() });
+                }
+            }
+        }
+    }
+
+    /// Changes the room chats and saves them, if `f` says something changed.
+    fn update_room_chats(&self, f: impl FnOnce(&mut RoomChats) -> bool) {
+        let snapshot = {
+            let mut chats = self.0.room_chats.lock().unwrap();
+            if !f(&mut chats) {
+                return;
+            }
+            chats.clone()
+        };
+        if let Err(e) = self.0.room_chat_store.save(&snapshot) {
+            warn!("saving room messages failed: {e:#}");
+        }
+        self.changed();
+    }
+
+    /// Puts "came in", "left" and "was removed" lines in the room's chat.
+    fn note_comings_and_goings(&self, before: &RoomState, after: &RoomState) {
+        let now = unix_ms(SystemTime::now());
+        let mut lines = Vec::new();
+        for who in after.members.keys().filter(|id| !before.members.contains_key(*id)) {
+            lines.push(Happening::Joined { who: *who });
+        }
+        for who in before.members.keys().filter(|id| !after.members.contains_key(*id)) {
+            let left = self.last_departure_was_own(after.id, who);
+            lines.push(if left { Happening::Left { who: *who } } else { Happening::Removed { who: *who } });
+        }
+        if lines.is_empty() || after.deleted {
+            return;
+        }
+        self.update_room_chats(|c| {
+            for what in lines {
+                c.happened(after.id, now, what);
+            }
+            true
+        });
+    }
+
+    /// Whether `who` left `room` themselves the last time they went out of it.
+    fn last_departure_was_own(&self, room: RoomId, who: &EndpointId) -> bool {
+        let stored = self.0.stored.lock().unwrap();
+        let Some(log) = stored.rooms.logs.get(&room) else { return true };
+        log.ops()
+            .iter()
+            .rev()
+            .find(|o| match &o.change {
+                Change::Leave => o.author == *who,
+                Change::Remove { who: removed } => removed == who,
+                _ => false,
+            })
+            .is_none_or(|o| matches!(o.change, Change::Leave))
+    }
+
     // ----- calls -----
 
     /// Rings a friend: starts a call, or adds them to the one we're in.
@@ -1069,6 +1788,12 @@ impl Service {
 
     pub fn accept_call(&self) -> Result<()> {
         let me = self.0.node.id();
+        // Rung into the voice of a room we're in: it's that room's, and lasts like one.
+        let ringing = match &*self.0.call.lock().unwrap() {
+            CallSlot::Ringing(r) => Some(r.call),
+            _ => None,
+        };
+        let room = ringing.filter(|call| self.room_state(*call).is_some_and(|r| r.is_member(&me)));
         let (call, from, members) = {
             let mut slot = self.0.call.lock().unwrap();
             let CallSlot::Ringing(ring) = &*slot else { bail!("nobody is calling") };
@@ -1076,6 +1801,7 @@ impl Service {
             let members: Vec<_> = ring.members.iter().filter(|m| m.id != me && m.id != from).cloned().collect();
             // The host is whoever the members say it is, once they answer.
             let mut g = GroupCall::new(call, me, None);
+            g.room = room.filter(|r| *r == call);
             g.connecting.extend(members.iter().map(|m| m.id));
             *slot = CallSlot::InCall(g);
             (call, from, members)
@@ -1135,9 +1861,10 @@ impl Service {
 
     /// As the call's host: takes `id` out of it, for everyone. Anyone may ring them back in.
     pub fn remove_from_call(&self, id: &EndpointId) -> Result<()> {
+        let managed = self.managed_rooms();
         let (call, everyone, ended) = {
             let mut slot = self.0.call.lock().unwrap();
-            let g = self.hosted(&mut slot, id)?;
+            let g = self.hosted(&mut slot, &managed, id)?;
             let everyone: Vec<_> = g.members.iter().chain(g.connecting.iter()).copied().collect();
             g.remove(id);
             (g.id, everyone, g.is_empty())
@@ -1155,9 +1882,10 @@ impl Service {
     /// As the call's host: turns `id`'s mic off (`on`), or back on if we were the ones who
     /// turned it off. They can always turn it back on themselves.
     pub fn silence(&self, id: &EndpointId, on: bool) -> Result<()> {
+        let managed = self.managed_rooms();
         let call = {
             let mut slot = self.0.call.lock().unwrap();
-            let g = self.hosted(&mut slot, id)?;
+            let g = self.hosted(&mut slot, &managed, id)?;
             if on {
                 g.silenced.insert(*id);
             } else {
@@ -1171,9 +1899,18 @@ impl Service {
     }
 
     /// The call we host, if `id` is talking in it.
-    fn hosted<'a>(&self, slot: &'a mut CallSlot, id: &EndpointId) -> Result<&'a mut GroupCall> {
+    fn hosted<'a>(
+        &self,
+        slot: &'a mut CallSlot,
+        managed: &HashSet<RoomId>,
+        id: &EndpointId,
+    ) -> Result<&'a mut GroupCall> {
         let CallSlot::InCall(g) = slot else { bail!("not in a call") };
-        if g.host != Some(self.0.node.id()) {
+        let allowed = match g.room {
+            Some(room) => managed.contains(&room),
+            None => g.host == Some(self.0.node.id()),
+        };
+        if !allowed {
             bail!("only the one who started the call can do that");
         }
         if !g.members.contains(id) {
@@ -1369,6 +2106,8 @@ impl Service {
         // Read contacts before taking the call lock; `state()` locks them in the other order.
         let name = self.display_name(&from);
         let is_friend = self.contact_state(&from) == Some(ContactState::Friend);
+        // If `call` is a room's voice: what `from` is in that room.
+        let room_role = |call: CallId| self.room_state(call).map(|r| r.role(&from));
         match msg {
             Control::Invite { call, members } => {
                 enum Answer {
@@ -1418,11 +2157,18 @@ impl Service {
                 let others = {
                     let mut slot = self.0.call.lock().unwrap();
                     match slot.group(call) {
-                        Some(g) if g.ringing.contains_key(&from) => Some((g.others(&from), g.host)),
+                        Some(g) if g.ringing.contains_key(&from) => Some((g.others(&from), g.host, g.room.is_some())),
                         _ => None,
                     }
                 };
-                if let Some((others, host)) = others {
+                if let Some((others, host, room)) = others {
+                    // In a room, the others only let in members and people they've heard of:
+                    // tell them about this guest, so they reach out too.
+                    if room {
+                        for other in &others {
+                            self.send(other, Control::Members { call, members: vec![from] });
+                        }
+                    }
                     if let Err(e) = self.admit(call, from) {
                         self.notice(Notice::Error { message: format!("{e:#}") });
                         return;
@@ -1454,7 +2200,16 @@ impl Service {
                 }
             }
             Control::Join { call } => {
-                let in_call = self.0.call.lock().unwrap().group(call).map(|g| (g.others(&from), g.host));
+                let member = room_role(call).flatten().is_some();
+                let in_call = self
+                    .0
+                    .call
+                    .lock()
+                    .unwrap()
+                    .group(call)
+                    // A room's voice is for its members, and guests someone in it rang in.
+                    .filter(|g| g.room.is_none() || member || g.involves(&from))
+                    .map(|g| (g.others(&from), g.host));
                 match in_call {
                     Some((others, host)) => {
                         if let Err(e) = self.admit(call, from) {
@@ -1518,11 +2273,12 @@ impl Service {
                     Us,
                     Other { ended: bool },
                 }
+                let manages = matches!(room_role(call), Some(Some(Role::Owner | Role::Moderator)));
                 let outcome = {
                     let mut slot = self.0.call.lock().unwrap();
                     let Some(g) = slot.group(call) else { return };
-                    // Only the host may do this.
-                    if g.host != Some(from) {
+                    // Only the host may do this, or in a room, whoever manages it.
+                    if if g.room.is_some() { !manages } else { g.host != Some(from) } {
                         return;
                     }
                     if who == me {
@@ -1546,14 +2302,20 @@ impl Service {
                 }
             }
             Control::Silence { call, on } => {
+                let manages = matches!(room_role(call), Some(Some(Role::Owner | Role::Moderator)));
+                let we_manage = self.managed_rooms().contains(&call);
                 let (from_host, we_host) = {
                     let mut slot = self.0.call.lock().unwrap();
                     let Some(g) = slot.group(call) else { return };
-                    if g.host == Some(me) && !on {
+                    let (from_host, we_host) = match g.room {
+                        Some(_) => (manages, we_manage),
+                        None => (g.host == Some(from), g.host == Some(me)),
+                    };
+                    if we_host && !on {
                         // A member we silenced turned their mic back on.
                         g.silenced.remove(&from);
                     }
-                    (g.host == Some(from), g.host == Some(me))
+                    (from_host, we_host)
                 };
                 if from_host {
                     let mut silenced_in = self.0.silenced_in.lock().unwrap();
@@ -1574,7 +2336,13 @@ impl Service {
                     self.changed();
                 }
             }
-            Control::Hello { .. } | Control::Chat { .. } => unreachable!("handled by on_message"),
+            Control::Hello { .. }
+            | Control::Chat { .. }
+            | Control::Rooms { .. }
+            | Control::RoomSync { .. }
+            | Control::RoomMessages { .. } => {
+                unreachable!("handled by on_message")
+            }
         }
     }
 
@@ -1588,6 +2356,12 @@ impl Service {
                     Ok(conn) => conn,
                     Err(e) => return debug!("incoming connection failed: {e:#}"),
                 };
+                if conn.alpn() == crate::node::OLD_ALPN {
+                    info!(peer = %conn.remote_id().fmt_short(), "an older nevar called; they need to update");
+                    service.0.outdated.lock().unwrap().insert(conn.remote_id());
+                    conn.close(CLOSE_OUTDATED.into(), b"update nevar");
+                    return service.changed();
+                }
                 match conn.accept_bi().await {
                     Ok((send, recv)) => service.attach(conn, send, recv),
                     Err(e) => debug!("no control stream: {e}"),
@@ -1600,16 +2374,19 @@ impl Service {
         let mut ticker = tokio::time::interval(DIAL_INTERVAL);
         loop {
             ticker.tick().await;
+            let roommates = self.roommates();
             let wanted: Vec<EndpointId> = {
                 let stored = self.0.stored.lock().unwrap();
                 let peers = self.0.peers.lock().unwrap();
                 stored
                     .contacts
                     .iter()
-                    .filter(|(id, c)| {
-                        matches!(c.state, ContactState::Friend | ContactState::Outgoing) && !peers.contains_key(*id)
-                    })
+                    .filter(|(_, c)| matches!(c.state, ContactState::Friend | ContactState::Outgoing))
                     .map(|(id, _)| *id)
+                    .chain(roommates)
+                    .filter(|id| !peers.contains_key(id))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
                     .collect()
             };
             for id in wanted {
@@ -1657,10 +2434,14 @@ impl Service {
             }
             let writer = self.0.rt.spawn(write_loop(send, rx));
             let reader = self.0.rt.spawn(self.clone().read_loop(peer, conn.stable_id(), recv));
-            peers.insert(peer, Peer { conn: conn.clone(), in_call: false, tx, tasks: [writer, reader] });
+            peers.insert(peer, Peer { conn: conn.clone(), call: None, tx, tasks: [writer, reader] });
         }
         info!(peer = %peer.fmt_short(), "connected");
+        self.0.outdated.lock().unwrap().remove(&peer);
         self.send_hello(peer);
+        self.send_rooms(peer);
+        let shared = self.shared_rooms(&peer);
+        self.ask_for_room_messages(peer, &shared);
 
         // A call member we were waiting to reach.
         let waiting = {
@@ -1679,7 +2460,8 @@ impl Service {
     async fn read_loop(self, peer: EndpointId, conn_id: usize, mut recv: RecvStream) {
         loop {
             match control::read(&mut recv).await {
-                Ok(msg) => self.on_message(peer, msg),
+                Ok(Some(msg)) => self.on_message(peer, msg),
+                Ok(None) => debug!(peer = %peer.fmt_short(), "skipped a message we don't know"),
                 Err(e) => {
                     debug!(peer = %peer.fmt_short(), "control stream ended: {e:#}");
                     break;
@@ -1729,14 +2511,25 @@ impl Service {
     fn on_message(&self, from: EndpointId, msg: Control) {
         match msg {
             Control::Hello { name, relation, call } => {
-                if let Some(peer) = self.0.peers.lock().unwrap().get_mut(&from) {
-                    peer.in_call = call.is_some();
-                }
+                let before = self
+                    .0
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .get_mut(&from)
+                    .map(|peer| std::mem::replace(&mut peer.call, call))
+                    .flatten();
                 let name = clean_name(&name).unwrap_or_else(|_| from.fmt_short().to_string());
                 self.reconcile(from, name, relation, call);
+                if self.0.peers.lock().unwrap().contains_key(&from) {
+                    self.on_whereabouts(from, before, call);
+                }
                 self.changed();
             }
             Control::Chat { id, text } => self.on_chat(from, id, text),
+            Control::Rooms { ops } => self.on_room_ops(from, ops),
+            Control::RoomSync { room, have } => self.on_room_sync(from, room, have),
+            Control::RoomMessages { messages } => self.on_room_messages(from, messages),
             other => self.on_call_message(from, other),
         }
     }
@@ -1789,8 +2582,17 @@ impl Service {
     }
 
     fn display_name(&self, id: &EndpointId) -> String {
-        if let Some(c) = self.0.stored.lock().unwrap().contacts.get(id) {
-            return c.name.clone();
+        {
+            let stored = self.0.stored.lock().unwrap();
+            if let Some(c) = stored.contacts.get(id) {
+                return c.name.clone();
+            }
+            if let Some(name) = stored.names.get(id) {
+                return name.clone();
+            }
+            if let Some(name) = stored.rooms.states().find_map(|r| r.names.get(id).cloned()) {
+                return name;
+            }
         }
         self.0.guests.lock().unwrap().get(id).cloned().unwrap_or_else(|| id.fmt_short().to_string())
     }

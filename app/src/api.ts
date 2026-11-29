@@ -61,6 +61,56 @@ export interface Contact {
   inCall: boolean;
   /** Messages from them not read yet. */
   unread: number;
+  /** They tried to reach us with a nevar too old to talk to. */
+  outdated?: boolean;
+}
+
+export type Role = "owner" | "moderator" | "member";
+
+export interface RoomMember {
+  id: string;
+  name: string;
+  /** null while only invited. */
+  role: Role | null;
+  online: boolean;
+  /** In the room's voice right now. */
+  here: boolean;
+  /** One of our friends. */
+  friend: boolean;
+}
+
+/** A voice room that's always there: members walk in and out without ringing anyone. */
+export interface Room {
+  /** Too big for a JavaScript number, so a string. */
+  id: string;
+  name: string;
+  /** null while we're only invited. */
+  role: Role | null;
+  /** Who invited us, while we haven't answered. */
+  invitedBy: string | null;
+  /** Owner first, then moderators, then everyone else. */
+  members: RoomMember[];
+  /** Invited and not answered yet. */
+  invited: RoomMember[];
+  /** We get a notification when someone goes in. */
+  notify: boolean;
+  /** What everyone sees at the top of the chat; empty for none. */
+  welcome: string;
+  /** Chat messages not read yet. */
+  unread: number;
+}
+
+/** One line of a room's chat: a message, or someone coming or going. */
+export interface RoomLine {
+  key: string;
+  kind: "message" | "joined" | "left" | "removed";
+  /** We wrote it, or it's about us. */
+  fromMe: boolean;
+  authorId: string;
+  /** "Sen" for us. */
+  author: string;
+  text: string;
+  atMs: number;
 }
 
 export interface Person {
@@ -97,8 +147,13 @@ export interface CallInfo {
   sinceMs: number | null;
   /** The app whose sound we share into the call. */
   sharing: string | null;
-  /** Friend code of whoever runs the call (may be us): they can take people out or silence them. */
+  /** Friend code of whoever runs the call (may be us). In a room, its owner. */
   host: string | null;
+  /** We may silence people or take them out: we host the call, or manage the room. */
+  canModerate: boolean;
+  /** The room this is the voice of. */
+  room: string | null;
+  roomName: string | null;
 }
 
 /** An app making sound, which can be shared into a call. */
@@ -112,6 +167,8 @@ export interface MusicApp {
 export interface AppState {
   me: { id: string; name: string; online: boolean };
   contacts: Contact[];
+  /** Rooms we're in or invited to, by name. */
+  rooms: Room[];
   call: CallInfo | null;
   settings: Settings;
   muted: boolean;
@@ -161,6 +218,11 @@ export type Notice =
   | { kind: "silenced"; name: string }
   | { kind: "unsilenced"; name: string }
   | { kind: "message"; from: string; name: string; text: string }
+  | { kind: "roomInvite"; room: string; name: string; by: string }
+  | { kind: "roomRemoved"; name: string }
+  | { kind: "roomDeleted"; name: string }
+  | { kind: "roomEntered"; room: string; name: string; who: string }
+  | { kind: "roomMessage"; room: string; name: string; who: string; text: string }
   | { kind: "error"; message: string };
 
 export const api = {
@@ -196,6 +258,20 @@ export const api = {
   overlayMenuOpen: () => invoke<boolean>("overlay_menu_open"),
   closeQuickMenu: () => invoke<void>("close_quick_menu"),
   openMain: () => invoke<void>("open_main"),
+  createRoom: (name: string, invite: string[]) => invoke<string>("create_room", { name, invite }),
+  inviteToRoom: (room: string, id: string) => invoke<void>("invite_to_room", { room, id }),
+  answerRoomInvite: (room: string, accept: boolean) => invoke<void>("answer_room_invite", { room, accept }),
+  removeFromRoom: (room: string, id: string) => invoke<void>("remove_from_room", { room, id }),
+  setModerator: (room: string, id: string, on: boolean) => invoke<void>("set_moderator", { room, id, on }),
+  renameRoom: (room: string, name: string) => invoke<void>("rename_room", { room, name }),
+  leaveRoom: (room: string) => invoke<void>("leave_room", { room }),
+  deleteRoom: (room: string) => invoke<void>("delete_room", { room }),
+  joinRoom: (room: string) => invoke<void>("join_room", { room }),
+  setRoomNotify: (room: string, on: boolean) => invoke<void>("set_room_notify", { room, on }),
+  sendRoomMessage: (room: string, text: string) => invoke<void>("send_room_message", { room, text }),
+  getRoomMessages: (room: string) => invoke<RoomLine[]>("get_room_messages", { room }),
+  markRoomRead: (room: string) => invoke<void>("mark_room_read", { room }),
+  setWelcome: (room: string, text: string) => invoke<void>("set_welcome", { room, text }),
 };
 
 /** Turns backend error text into something to show the user, in Turkish. */
@@ -222,6 +298,12 @@ export function describeError(e: unknown): string {
     ["can't capture an app's sound", "Bu Windows sürümü uygulama sesini paylaşamıyor (Windows 10 2004 ve sonrası gerekir)."],
     ["refused to capture", "Windows bu uygulamanın sesini vermedi."],
     ["mic or speakers", "Mikrofon veya hoparlör açılamadı. Ayarlar'dan başka bir cihaz seç."],
+    ["room name can't be empty", "Odaya bir isim ver."],
+    ["you can only invite friends", "Sadece arkadaşlarını davet edebilirsin."],
+    ["you can't do that in this room", "Bu odada buna yetkin yok."],
+    ["you're not in that room", "Bu odanın üyesi değilsin."],
+    ["the room is full", "Oda dolu: aynı anda en fazla 10 kişi konuşabilir."],
+    ["leave the call you're in first", "Önce şu anki görüşmeden çık."],
   ];
   return known.find(([needle]) => text.includes(needle))?.[1] ?? text;
 }
@@ -248,6 +330,16 @@ export function describeNotice(n: Notice): string {
       return `${n.name} mikrofonunu geri açtı.`;
     case "message":
       return `${n.name}: ${n.text}`;
+    case "roomInvite":
+      return `${n.by} seni “${n.name}” odasına davet etti.`;
+    case "roomRemoved":
+      return `“${n.name}” odasından çıkarıldın.`;
+    case "roomDeleted":
+      return `“${n.name}” odası silindi.`;
+    case "roomMessage":
+      return `${n.name} · ${n.who}: ${n.text}`;
+    case "roomEntered":
+      return `${n.who} “${n.name}” odasına girdi.`;
     case "error":
       return describeError(n.message);
   }

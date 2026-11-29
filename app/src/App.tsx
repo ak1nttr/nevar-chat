@@ -4,16 +4,23 @@ import { Notice, ShortcutUsed } from "./api";
 import { useAppState, useToasts } from "./hooks";
 import { notify, windowFocused } from "./notify";
 import { listen } from "@tauri-apps/api/event";
-import { messageChime, startRinging, toggleCue } from "./ringtone";
-import { Home } from "./components/Home";
+import { messageChime, roomCue, startRinging, toggleCue } from "./ringtone";
+import { Home, HomeTab } from "./components/Home";
 import { CallScreen } from "./components/Call";
 import { CallBar } from "./components/CallBar";
 import { ChatPage } from "./components/Chat";
+import { NewRoomPage, RoomPage, RoomSettingsPage } from "./components/Rooms";
 import { SettingsPage } from "./components/SettingsPage";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ThemeContext, useApplyTheme } from "./theme";
 
-type Page = { kind: "home" } | { kind: "settings" } | { kind: "chat"; id: string };
+type Page =
+  | { kind: "home" }
+  | { kind: "settings" }
+  | { kind: "chat"; id: string }
+  | { kind: "room"; id: string }
+  | { kind: "roomSettings"; id: string }
+  | { kind: "newRoom" };
 
 const scene = new URLSearchParams(location.search).get("scene");
 
@@ -21,6 +28,9 @@ const scene = new URLSearchParams(location.search).get("scene");
 function firstPage(): Page {
   if (scene === "settings") return { kind: "settings" };
   if (scene === "chat") return { kind: "chat", id: "cb72014711aa0e5c2b9d8f3e4a1b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b" };
+  if (scene === "room") return { kind: "room", id: "1001" };
+  if (scene === "new-room") return { kind: "newRoom" };
+  if (scene === "room-settings") return { kind: "roomSettings", id: "1001" };
   return { kind: "home" };
 }
 
@@ -28,6 +38,7 @@ export default function App() {
   const state = useAppState();
   const shade = useApplyTheme(state?.settings.theme);
   const [page, setPage] = useState<Page>(firstPage);
+  const [homeTab, setHomeTab] = useState<HomeTab>(scene === "rooms" ? "rooms" : "friends");
   // Whether the call fills the window. Folded away, it's a strip under whatever page is open.
   const [callOpen, setCallOpen] = useState(scene !== "call-home");
   const foldCall = useCallback(() => setCallOpen(false), []);
@@ -35,12 +46,23 @@ export default function App() {
   pageRef.current = page;
 
   const { toasts, push } = useToasts((n: Notice) => {
-    if (n.kind !== "message") return true;
-    const open = pageRef.current.kind === "chat" && pageRef.current.id === n.from;
+    // Room news worth hearing about from behind a game: also as a Windows notification.
+    if (n.kind === "roomEntered" || n.kind === "roomInvite") {
+      windowFocused().then((focused) => {
+        if (focused) return;
+        notify(n.name, n.kind === "roomEntered" ? `${n.who} odaya girdi` : `${n.by} seni odaya davet etti`);
+      });
+      return true;
+    }
+    if (n.kind !== "message" && n.kind !== "roomMessage") return true;
+    const page = pageRef.current;
+    const open =
+      n.kind === "message" ? page.kind === "chat" && page.id === n.from : page.kind === "room" && page.id === n.room;
+    const [title, body] = n.kind === "message" ? [n.name, n.text] : [n.name, `${n.who}: ${n.text}`];
     windowFocused().then((focused) => {
       if (!focused) {
         messageChime();
-        notify(n.name, n.text);
+        notify(title, body);
         getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else if (!open) {
         messageChime();
@@ -85,6 +107,21 @@ export default function App() {
     }
   }, [phase]);
 
+  // In a room, a soft rising note when someone comes in, falling when someone leaves.
+  const roomId = state?.call?.room ?? null;
+  const roomPeople = roomId ? (state?.call?.members.map((m) => m.id) ?? []) : [];
+  const roomPeopleKey = roomPeople.join(",");
+  const lastRoom = useRef<{ room: string | null; people: string[] }>({ room: null, people: [] });
+  useEffect(() => {
+    const last = lastRoom.current;
+    if (roomId && last.room === roomId) {
+      if (roomPeople.some((id) => !last.people.includes(id))) roomCue(true);
+      else if (last.people.some((id) => !roomPeople.includes(id))) roomCue(false);
+    }
+    lastRoom.current = { room: roomId, people: roomPeople };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId, roomPeopleKey]);
+
   // Every new call starts full window.
   const hasCall = state?.call != null;
   const hadCall = useRef(hasCall);
@@ -113,11 +150,27 @@ export default function App() {
         <SettingsPage state={state} onClose={home} toast={push} />
       ) : page.kind === "chat" ? (
         <ChatPage state={state} id={page.id} onBack={home} toast={push} />
+      ) : page.kind === "room" ? (
+        <RoomPage
+          state={state}
+          id={page.id}
+          onBack={home}
+          onSettings={() => setPage({ kind: "roomSettings", id: page.id })}
+          toast={push}
+        />
+      ) : page.kind === "roomSettings" ? (
+        <RoomSettingsPage state={state} id={page.id} onBack={() => setPage({ kind: "room", id: page.id })} toast={push} />
+      ) : page.kind === "newRoom" ? (
+        <NewRoomPage state={state} onBack={home} onCreated={(id) => setPage({ kind: "room", id })} toast={push} />
       ) : (
         <Home
           state={state}
           onSettings={() => setPage({ kind: "settings" })}
           onChat={(id) => setPage({ kind: "chat", id })}
+          onRoom={(id) => setPage({ kind: "room", id })}
+          onNewRoom={() => setPage({ kind: "newRoom" })}
+          tab={homeTab}
+          onTab={setHomeTab}
           toast={push}
         />
       )}

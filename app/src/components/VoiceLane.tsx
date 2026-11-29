@@ -27,6 +27,8 @@ interface Props {
   onVolume?: (volume: number) => void;
   /** They run the call. */
   host?: boolean;
+  /** What the host badge means here. */
+  hostTitle?: string;
   /** We host the call and turned their mic off. */
   silenced?: boolean;
   /** Only for the call's host: turn their mic off or back on, or take them out of the call. */
@@ -43,6 +45,7 @@ export function VoiceLane({
   volume = 1,
   onVolume,
   host,
+  hostTitle = "Görüşmeyi başlatan",
   silenced,
   onSilence,
   onRemove,
@@ -100,7 +103,7 @@ export function VoiceLane({
             <span className="lane-name">{label}</span>
           )}
           {host && (
-            <span className="lane-host" title="Görüşmeyi başlatan">
+            <span className="lane-host" title={hostTitle}>
               kurucu
             </span>
           )}
