@@ -2,6 +2,7 @@
 //! to the people watching. See `sharer` for the whole pipeline.
 
 pub mod sources;
+pub mod transport;
 pub mod wire;
 #[cfg(windows)]
 pub mod gpu;
