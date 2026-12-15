@@ -7,6 +7,7 @@ pub mod node;
 pub mod probe;
 pub mod room_chat;
 pub mod rooms;
+pub mod screen;
 pub mod protocol;
 pub mod hotkeys;
 pub mod ptt;
