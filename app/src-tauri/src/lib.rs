@@ -5,6 +5,7 @@ mod overlay;
 use std::str::FromStr;
 
 use nevar_core::{
+    activity,
     EndpointId,
     hotkeys::Hotkeys,
     files::{self, FileHash},
@@ -76,6 +77,7 @@ fn set_name(service: State<Service>, name: String) -> CmdResult {
 
 #[tauri::command]
 async fn set_settings(app: AppHandle, service: State<'_, Service>, settings: Settings) -> CmdResult {
+    app.state::<activity::Watcher>().set_enabled(settings.show_playing);
     service.set_settings(settings);
     apply_shortcuts(&app);
     overlay::sync(&app);
@@ -566,6 +568,11 @@ pub fn run() {
             }))?;
             // Shared files show in the chat straight from their folder.
             app.asset_protocol_scope().allow_directory(service.files_dir(), true)?;
+            // Looks for games only while friends are to see them.
+            let playing = service.clone();
+            app.manage(activity::Watcher::start(service.settings().show_playing, move |game| {
+                playing.set_playing(game)
+            }));
             app.manage(service);
             app.manage(overlay::Overlay::default());
             let handle = app.handle().clone();
