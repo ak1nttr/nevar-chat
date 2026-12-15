@@ -24,6 +24,10 @@ export interface Settings {
   theme: Theme;
   /** The pixel sharks behind the friend list. */
   ambient_motion: boolean;
+  /** Friends see which game we're playing. */
+  show_playing: boolean;
+  /** Games never shown to friends, by name. */
+  hidden_games: string[];
 }
 
 /** A key combination: a Windows virtual-key code (keyboard or mouse) plus modifiers. */
@@ -63,6 +67,8 @@ export interface Contact {
   unread: number;
   /** They tried to reach us with a nevar too old to talk to. */
   outdated?: boolean;
+  /** The game they're playing. */
+  playing?: string | null;
 }
 
 export type Role = "owner" | "moderator" | "member";
@@ -77,6 +83,8 @@ export interface RoomMember {
   here: boolean;
   /** One of our friends. */
   friend: boolean;
+  /** The game they're playing. */
+  playing?: string | null;
 }
 
 /** A voice room that's always there: members walk in and out without ringing anyone. */
@@ -191,7 +199,8 @@ export interface MusicApp {
 }
 
 export interface AppState {
-  me: { id: string; name: string; online: boolean };
+  /** `playing`: the game running here, shown to friends or not. */
+  me: { id: string; name: string; online: boolean; playing?: string | null };
   contacts: Contact[];
   /** Rooms we're in or invited to, by name. */
   rooms: Room[];

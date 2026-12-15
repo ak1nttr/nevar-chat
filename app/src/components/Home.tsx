@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, AppState, Contact, describeError } from "../api";
 import { Ambient } from "./Ambient";
-import { Loader, Rolling } from "./Bits";
+import { Loader, Playing, Rolling } from "./Bits";
 import { Icon } from "./Icon";
 import { TopBar } from "./Mark";
 import { RoomList } from "./Rooms";
@@ -203,7 +203,9 @@ function FriendRow({ contact: c, inCall, callBusy, run, onChat }: FriendRowProps
         <Icon name="close" size={14} />
       </button>
       {c.online && c.inCall ? (
-        <span className="row-note busy">görüşmede</span>
+        <Playing game={c.playing} lead="görüşmede" live />
+      ) : c.online && c.playing ? (
+        <Playing game={c.playing} />
       ) : !c.online && c.outdated ? (
         <span className="row-note warn" title="Eski bir nevar kullanıyor; güncelleyince konuşabilirsiniz">
           eski sürüm
