@@ -166,7 +166,7 @@ impl Bot {
                     }
                 }
             }
-            Notice::FriendRequest { .. } => {}
+            Notice::FriendRequest { .. } | Notice::ScreenEnded { .. } => {}
             Notice::FriendAccepted { name } => println!("✓ {name} isteğimi kabul etti."),
             Notice::CallDeclined { name } => println!("☎ {name} reddetti ya da meşgul."),
             Notice::NoAnswer { name } => println!("☎ {name} açmadı."),
