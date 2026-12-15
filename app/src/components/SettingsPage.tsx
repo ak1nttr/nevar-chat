@@ -15,6 +15,7 @@ import {
 } from "../api";
 import { hotkeyFromKeyboard, hotkeyFromMouse, hotkeyLabel, sameHotkey, vkFromKeyboard, vkFromMouse, vkLabel } from "../keys";
 import { Icon } from "./Icon";
+import { PlayingSettings } from "./PlayingSettings";
 import { TopBar } from "./Mark";
 import { displayLevel } from "./VoiceLane";
 
@@ -80,6 +81,8 @@ export function SettingsPage({ state, onClose, toast }: Props) {
             />
           </Field>
         </Group>
+
+        <PlayingSettings settings={settings} playing={state.me.playing} update={update} />
 
         <Group label="Görünüm">
           <div className="segmented" role="group" aria-label="Tema">

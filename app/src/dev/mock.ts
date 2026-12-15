@@ -25,10 +25,10 @@ if (overlayScene) {
   document.head.append(style);
 }
 
-const me = { id: "21cb7ffb12beccbafa316c0ac7e1289379009d52626a86df8e231316b1d06598", name: "Akın", online: true };
+const me = { id: "21cb7ffb12beccbafa316c0ac7e1289379009d52626a86df8e231316b1d06598", name: "Akın", online: true, playing: "Rust" };
 const friends = [
-  { id: "cb72014711aa0e5c2b9d8f3e4a1b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b", name: "Emre", state: "friend", online: true },
-  { id: "9a3f55e01b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e", name: "Selin Yıldız", state: "friend", online: true },
+  { id: "cb72014711aa0e5c2b9d8f3e4a1b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b", name: "Emre", state: "friend", online: true, playing: "Counter-Strike 2" },
+  { id: "9a3f55e01b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e", name: "Selin Yıldız", state: "friend", online: true, playing: "Minecraft" },
   { id: "4be81c0d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b", name: "Mert", state: "friend", online: false },
   { id: "e0c4d7a12b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e", name: "Deniz Kaya", state: "friend", online: false },
   { id: "77d1a9b03c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f", name: "İrem", state: "incoming", online: false },
@@ -167,6 +167,7 @@ const member = (f: { id: string; name: string }, role: Role | null, online: bool
   online,
   here,
   friend: f.id !== guest.id,
+  playing: online ? friends.find((c) => c.id === f.id)?.playing ?? null : null,
 });
 const rooms: Room[] = [
   {
@@ -230,6 +231,8 @@ const state: AppState = {
     music_volume: 0.6,
     theme: "system",
     ambient_motion: true,
+    show_playing: true,
+    hidden_games: ["The Sims 4"],
   },
   muted: false,
   deafened: false,
