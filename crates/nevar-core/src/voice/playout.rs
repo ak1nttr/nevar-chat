@@ -9,7 +9,7 @@ use iroh::EndpointId;
 use tracing::warn;
 
 use super::{
-    Controls, Levels,
+    Controls, Levels, LocalEcho,
     jitter::{JitterBuffer, Next},
 };
 use crate::audio::{
@@ -98,6 +98,8 @@ pub struct Playout {
     levels: Arc<Levels>,
     /// Receives a mono copy of everything played, as the echo canceller's reference.
     played: Option<SyncSender<Frame>>,
+    /// Sound we share that this computer plays by itself, added to the echo reference.
+    local_echo: Option<LocalEcho>,
     frame: StereoFrame,
     pos: usize,
 }
@@ -109,7 +111,13 @@ impl Playout {
         levels: Arc<Levels>,
         played: Option<SyncSender<Frame>>,
     ) -> Self {
-        Self { sources, controls, levels, played, frame: [0.0; STEREO_SAMPLES], pos: STEREO_SAMPLES }
+        Self { sources, controls, levels, played, local_echo: None, frame: [0.0; STEREO_SAMPLES], pos: STEREO_SAMPLES }
+    }
+
+    /// Adds sound shared from this computer to the echo reference (see [`LocalEcho`]).
+    pub fn with_local_echo(mut self, echo: LocalEcho) -> Self {
+        self.local_echo = Some(echo);
+        self
     }
 
     /// Fills `out` with stereo 48 kHz samples, interleaved left/right.
@@ -194,8 +202,14 @@ impl Playout {
         let mono = downmix(&self.frame);
         self.levels.speaker.store(rms(&mono).to_bits(), Ordering::Relaxed);
         if let Some(played) = &self.played {
+            let mut reference = mono;
+            if let Some(local) = self.local_echo.as_ref().and_then(LocalEcho::pop) {
+                for (r, l) in reference.iter_mut().zip(local.iter()) {
+                    *r = (*r + l).clamp(-1.0, 1.0);
+                }
+            }
             // If the sender thread is behind, it just misses some reference audio.
-            let _ = played.try_send(mono);
+            let _ = played.try_send(reference);
         }
     }
 }
@@ -310,5 +324,21 @@ mod tests {
         let mut out = vec![1.0; 500];
         playout.fill(&mut out);
         assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    /// Shared music this computer plays by itself reaches the echo reference, not the speakers.
+    #[test]
+    fn shared_music_goes_into_the_echo_reference_only() {
+        let (played_tx, played_rx) = std::sync::mpsc::sync_channel(4);
+        let echo = LocalEcho::default();
+        let mut playout =
+            Playout::new(Sources::default(), Arc::new(Controls::default()), Arc::new(Levels::default()), Some(played_tx))
+                .with_local_echo(echo.clone());
+        echo.push(tone(440.0, 0));
+        let mut out = [0.0; STEREO_SAMPLES];
+        playout.fill(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0), "the app plays itself; we don't play it twice");
+        let reference = played_rx.try_recv().unwrap();
+        assert!((rms(&reference) - rms(&tone(440.0, 0))).abs() < 1e-3);
     }
 }
