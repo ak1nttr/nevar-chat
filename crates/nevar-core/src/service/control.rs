@@ -85,6 +85,10 @@ pub enum Control {
     DmSync { upto: u64 },
     /// I have your messages up to `upto` (after each one arrives).
     DmAck { upto: u64 },
+    // New in 0.7.
+    /// The game I'm playing, or `None` when I stop (or stop showing it). Sent on connecting
+    /// while playing, then as it changes.
+    Activity { game: Option<String> },
 }
 
 /// Room messages per [`Control::RoomMessages`]: at the longest, still well under [`MAX_MESSAGE`].

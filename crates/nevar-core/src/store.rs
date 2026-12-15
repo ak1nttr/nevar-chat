@@ -79,6 +79,10 @@ pub struct Settings {
     pub theme: Theme,
     /// The slow pixel creatures behind the friend list.
     pub ambient_motion: bool,
+    /// Friends see which game we're playing.
+    pub show_playing: bool,
+    /// Games never shown to friends, by name.
+    pub hidden_games: Vec<String>,
 }
 
 impl Default for Settings {
@@ -97,6 +101,8 @@ impl Default for Settings {
             music_volume: crate::voice::controls::DEFAULT_MUSIC_VOLUME,
             theme: Theme::System,
             ambient_motion: true,
+            show_playing: true,
+            hidden_games: Vec::new(),
         }
     }
 }

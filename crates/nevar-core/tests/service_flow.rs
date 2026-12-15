@@ -307,3 +307,33 @@ async fn host_can_silence_and_remove_and_hands_over_on_leaving() {
 
     tokio::join!(a.service.shutdown(), b.service.shutdown(), c.service.shutdown());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn friends_see_the_game_unless_hidden() {
+    let a = Peer::start("oyuncu").await;
+    let b = Peer::start("izleyen").await;
+    // Already playing before the friend connects: they learn it on connecting.
+    a.service.set_playing(Some("Counter-Strike 2".into()));
+    befriend(&a, &b).await;
+    let (ida, idb) = (a.id(), b.id());
+    let sees = |game: Option<&'static str>| {
+        move |s: &AppState| contact(s, &ida).is_some_and(|c| c.playing.as_deref() == game)
+    };
+    b.wait_for("the game", sees(Some("Counter-Strike 2"))).await;
+
+    a.service.set_playing(Some("Rust".into()));
+    b.wait_for("the new game", sees(Some("Rust"))).await;
+
+    let mut settings = a.service.state().settings;
+    settings.hidden_games = vec!["rust".into()];
+    a.service.set_settings(settings.clone());
+    b.wait_for("a hidden game gone", sees(None)).await;
+    assert_eq!(a.service.state().me.playing.as_deref(), Some("Rust"), "still known here");
+
+    a.service.set_playing(Some("Dota 2".into()));
+    b.wait_for("another game", sees(Some("Dota 2"))).await;
+    settings.show_playing = false;
+    a.service.set_settings(settings);
+    b.wait_for("nothing when turned off", sees(None)).await;
+    assert!(contact(&a.service.state(), &idb).is_some_and(|c| c.playing.is_none()));
+}
