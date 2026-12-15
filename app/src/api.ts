@@ -1,6 +1,6 @@
 // Typed bridge to the Rust side. Shapes mirror nevar-core's service types.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type ContactState = "outgoing" | "incoming" | "friend" | "declined";
 export type CallPhase = "outgoing" | "incoming" | "active";
@@ -188,6 +188,51 @@ export interface CallInfo {
   /** The room this is the voice of. */
   room: string | null;
   roomName: string | null;
+  /** Others sharing their screen in the call. */
+  screens: ScreenShare[];
+  /** Our shared screen. */
+  myScreen: MyScreen | null;
+}
+
+/** A screen or window that can be shared. */
+export interface ScreenSource {
+  /** Hand it back to share it. */
+  id: string;
+  kind: "screen" | "window";
+  /** "Ekran 1", or the window's title. */
+  name: string;
+  /** The window's program, e.g. "chrome.exe". */
+  app: string | null;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+/** How our screen is sent; changeable while sharing. */
+export interface ScreenQuality {
+  /** At most this tall; 0 keeps the original size. */
+  maxHeight: number;
+  fps: number;
+  /** 0 picks one from the size and frame rate. */
+  bitrateKbps: number;
+  cursor: boolean;
+}
+
+export type ScreenAudioChoice = { kind: "none" } | { kind: "window" } | { kind: "app"; pid: number };
+
+/** Someone else's shared screen. */
+export interface ScreenShare {
+  person: Person;
+  title: string;
+  audio: boolean;
+  watching: boolean;
+}
+
+export interface MyScreen {
+  title: string;
+  audio: boolean;
+  quality: ScreenQuality;
+  viewers: Person[];
 }
 
 /** An app making sound, which can be shared into a call. */
@@ -257,6 +302,7 @@ export type Notice =
   | { kind: "roomRemoved"; name: string }
   | { kind: "roomDeleted"; name: string }
   | { kind: "roomEntered"; room: string; name: string; who: string }
+  | { kind: "screenEnded"; name: string }
   | { kind: "roomMessage"; room: string; name: string; who: string; text: string }
   | { kind: "error"; message: string };
 
@@ -287,6 +333,14 @@ export const api = {
   getMicTest: () => invoke<MicTest | null>("get_mic_test"),
   musicApps: () => invoke<MusicApp[]>("music_apps"),
   shareApp: (pid: number) => invoke<void>("share_app", { pid }),
+  screenSources: () => invoke<ScreenSource[]>("screen_sources"),
+  shareScreen: (source: string, quality: ScreenQuality, audio: ScreenAudioChoice) =>
+    invoke<void>("share_screen", { source, quality, audio }),
+  setScreenQuality: (quality: ScreenQuality) => invoke<void>("set_screen_quality", { quality }),
+  stopScreen: () => invoke<void>("stop_screen"),
+  watchScreen: (id: string, on: boolean) => invoke<void>("watch_screen", { id, on }),
+  /** Frames of the screen we watch come to `channel` as raw bytes (see video.ts). */
+  videoChannel: (channel: Channel<ArrayBuffer>) => invoke<void>("video_channel", { channel }),
   stopSharing: () => invoke<void>("stop_sharing"),
   pauseShortcuts: (paused: boolean) => invoke<void>("pause_shortcuts", { paused }),
   overlayHasContent: (has: boolean) => invoke<void>("overlay_has_content", { has }),
@@ -389,6 +443,8 @@ export function describeNotice(n: Notice): string {
       return `${n.name} · ${n.who}: ${n.text}`;
     case "roomEntered":
       return `${n.who} “${n.name}” odasına girdi.`;
+    case "screenEnded":
+      return `${n.name} ekran paylaşımını bitirdi.`;
     case "error":
       return describeError(n.message);
   }
