@@ -16,6 +16,9 @@
 
 mod activity;
 pub mod control;
+mod screen;
+
+pub use screen::{MyScreenView, ScreenAudio, ScreenView, VideoSink};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -120,6 +123,8 @@ pub enum Notice {
     RoomMessage { room: String, name: String, who: String, text: String },
     /// `who` went into a room we asked to hear about.
     RoomEntered { room: String, name: String, who: String },
+    /// `name` stopped sharing the screen we were watching.
+    ScreenEnded { name: String },
     Error { message: String },
 }
 
@@ -309,6 +314,10 @@ pub struct CallView {
     /// The room this is the voice of.
     pub room: Option<String>,
     pub room_name: Option<String>,
+    /// Others sharing their screen in the call.
+    pub screens: Vec<ScreenView>,
+    /// Our shared screen.
+    pub my_screen: Option<MyScreenView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -385,6 +394,8 @@ struct GroupCall {
     since: Option<SystemTime>,
     /// Music we're sharing into the call.
     music: Option<Sharing>,
+    /// Shared screens: ours, and others'.
+    screens: screen::CallScreens,
 }
 
 /// Music we share. Dropping it stops the sharing.
@@ -422,6 +433,7 @@ impl GroupCall {
             connecting: HashSet::new(),
             since: None,
             music: None,
+            screens: screen::CallScreens::default(),
         }
     }
 
@@ -441,6 +453,7 @@ impl GroupCall {
         let was_member = self.members.contains(id);
         self.members.retain(|m| m != id);
         self.silenced.remove(id);
+        self.screens.remove(id);
         if let Some(audio) = &self.audio {
             audio.remove_peer(id);
         }
@@ -448,6 +461,7 @@ impl GroupCall {
         if self.room.is_some() && self.members.is_empty() {
             self.audio = None;
             self.music = None;
+            self.screens.stop_mine();
             self.since = None;
         }
         // The host left: everyone still here picks the same successor.
@@ -502,8 +516,8 @@ struct Peer {
     /// The game they told us they're playing.
     playing: Option<String>,
     tx: mpsc::UnboundedSender<Control>,
-    /// Writing and reading control messages, and handing out files.
-    tasks: [JoinHandle<()>; 3],
+    /// Writing and reading control messages, handing out files, receiving video.
+    tasks: [JoinHandle<()>; 4],
 }
 
 impl Drop for Peer {
@@ -556,6 +570,8 @@ struct Inner {
     silenced_in: Mutex<Option<CallId>>,
     /// The game running here, as the activity watcher last saw it. Taken on its own.
     playing: Mutex<Option<String>>,
+    /// Where frames of the screen we watch go. Taken on its own.
+    video_sink: Mutex<Option<VideoSink>>,
     // Lock order: `stored`, then `peers`, then `call`, then `guests`. Never send while
     // holding `call`: sending takes `peers`.
     call: Mutex<CallSlot>,
@@ -634,6 +650,7 @@ impl Service {
             mic_test: Mutex::new(None),
             silenced_in: Mutex::new(None),
             playing: Mutex::new(None),
+            video_sink: Mutex::new(None),
             call: Mutex::new(CallSlot::Idle),
             controls,
             ptt,
@@ -792,12 +809,15 @@ impl Service {
                     can_moderate: false,
                     room: None,
                     room_name: room_of_call(r.call).map(|r| r.name),
+                    screens: Vec::new(),
+                    my_screen: None,
                 }),
                 CallSlot::InCall(g) => {
                     let mut ringing: Vec<_> = g.ringing.iter().collect();
                     ringing.sort_by_key(|(_, since)| **since);
                     let room = g.room.and_then(room_of_call);
                     let phase = if g.members.is_empty() && room.is_none() { CallPhase::Outgoing } else { CallPhase::Active };
+                    let (screens, my_screen) = g.screens.views(&person);
                     Some(CallView {
                         phase,
                         caller: None,
@@ -819,6 +839,8 @@ impl Service {
                         },
                         room: room.as_ref().map(|r| r.id.to_string()),
                         room_name: room.map(|r| r.name),
+                        screens,
+                        my_screen,
                     })
                 }
             }
@@ -2309,6 +2331,7 @@ impl Service {
                 Err(e) => warn!(peer = %peer.fmt_short(), "couldn't add to the call: {e:#}"),
             }
         }
+        self.screen_to_newcomer(call, peer);
         self.changed();
         Ok(())
     }
@@ -2692,7 +2715,10 @@ impl Service {
             | Control::Dm { .. }
             | Control::DmSync { .. }
             | Control::DmAck { .. }
-            | Control::Activity { .. } => {
+            | Control::Activity { .. }
+            | Control::Screen { .. }
+            | Control::Watch { .. }
+            | Control::Keyframe { .. } => {
                 unreachable!("handled by on_message")
             }
         }
@@ -2787,7 +2813,8 @@ impl Service {
             let writer = self.0.rt.spawn(write_loop(send, rx));
             let reader = self.0.rt.spawn(self.clone().read_loop(peer, conn.stable_id(), recv));
             let server = self.0.rt.spawn(self.clone().serve_files(conn.clone()));
-            peers.insert(peer, Peer { conn: conn.clone(), call: None, playing: None, tx, tasks: [writer, reader, server] });
+            let video = self.receive_video(peer, conn.clone());
+            peers.insert(peer, Peer { conn: conn.clone(), call: None, playing: None, tx, tasks: [writer, reader, server, video] });
         }
         info!(peer = %peer.fmt_short(), "connected");
         self.0.outdated.lock().unwrap().remove(&peer);
@@ -2896,6 +2923,9 @@ impl Service {
             Control::RoomSync { room, have } => self.on_room_sync(from, room, have),
             Control::RoomMessages { messages } => self.on_room_messages(from, messages),
             Control::Activity { game } => self.on_activity(from, game),
+            msg @ (Control::Screen { .. } | Control::Watch { .. } | Control::Keyframe { .. }) => {
+                self.on_screen_message(from, msg)
+            }
             other => self.on_call_message(from, other),
         }
     }

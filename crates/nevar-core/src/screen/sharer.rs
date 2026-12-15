@@ -3,7 +3,11 @@
 //! picture stands still, so sharing a quiet screen costs almost nothing.
 
 use std::{
-    sync::mpsc::{Receiver, Sender, TryRecvError, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -59,8 +63,21 @@ pub enum Ended {
     Failed(String),
 }
 
-/// Shares one screen or window until dropped (dropping the command sender ends the loop).
+/// Shares one screen or window until dropped.
 pub struct Sharer {
+    control: ShareControl,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Sharer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Steers a running [`Sharer`] from anywhere; doesn't keep it running.
+#[derive(Clone)]
+pub struct ShareControl {
     commands: Sender<Command>,
 }
 
@@ -76,6 +93,8 @@ impl Sharer {
         let (kind, handle) = source.handle().context("not a screen or window")?;
         let (commands, inbox) = channel();
         let (ready_tx, ready) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let name = source.name.clone();
         std::thread::Builder::new().name("screen-share".into()).spawn(move || {
             // SAFETY: COM for this thread, as WinRT capture and Media Foundation need.
@@ -92,16 +111,22 @@ impl Sharer {
             };
             info!(source = %name, "screen sharing started");
             let mut pipeline = Pipeline::new(gpu, capture, quality);
-            let end = pipeline.run(&inbox, on_frame);
+            let end = pipeline.run(&inbox, &stopped, on_frame);
             info!(source = %name, "screen sharing stopped");
             if let Some(end) = end {
                 on_end(end);
             }
         })?;
         ready.recv_timeout(Duration::from_secs(5)).context("the capture didn't start")??;
-        Ok(Self { commands })
+        Ok(Self { control: ShareControl { commands }, stop })
     }
 
+    pub fn control(&self) -> ShareControl {
+        self.control.clone()
+    }
+}
+
+impl ShareControl {
     pub fn set_quality(&self, quality: Quality) {
         let _ = self.commands.send(Command::Quality(quality));
     }
@@ -153,9 +178,12 @@ impl Pipeline {
         }
     }
 
-    fn run(&mut self, inbox: &Receiver<Command>, mut on_frame: impl FnMut(VideoFrame)) -> Option<Ended> {
+    fn run(&mut self, inbox: &Receiver<Command>, stop: &AtomicBool, mut on_frame: impl FnMut(VideoFrame)) -> Option<Ended> {
         let mut due = Instant::now();
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
             loop {
                 match inbox.try_recv() {
                     Ok(command) => self.apply(command),
@@ -342,9 +370,9 @@ mod window_test {
         let sharer = Sharer::start(&source, Quality::default(), move |f| sink.lock().unwrap().push(f), |_| {}).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(frames.lock().unwrap().is_empty(), "nothing is encoded while nobody watches");
-        sharer.set_watched(true);
+        sharer.control().set_watched(true);
         std::thread::sleep(Duration::from_millis(800));
-        sharer.keyframe();
+        sharer.control().keyframe();
         std::thread::sleep(Duration::from_millis(300));
         drop(sharer);
         unsafe {

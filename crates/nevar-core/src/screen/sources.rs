@@ -41,7 +41,7 @@ impl Source {
     }
 }
 
-pub(crate) fn source_id(kind: SourceKind, handle: isize) -> String {
+pub fn source_id(kind: SourceKind, handle: isize) -> String {
     match kind {
         SourceKind::Screen => format!("s:{handle}"),
         SourceKind::Window => format!("w:{handle}"),
