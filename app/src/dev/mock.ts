@@ -116,8 +116,30 @@ function callFor(scene: string): AppState["call"] {
     canModerate: true,
     room: null as string | null,
     roomName: null as string | null,
+    screens: [] as NonNullable<AppState["call"]>["screens"],
+    myScreen: null as NonNullable<AppState["call"]>["myScreen"],
   };
   switch (scene) {
+    case "screen":
+    case "screen-watch":
+    case "screen-watch-tune":
+    case "screen-pick":
+    case "screen-mine":
+      return {
+        ...call,
+        phase: "active",
+        members: [person(friends[0]), person(friends[1])],
+        sinceMs: Date.now() - 1_204_000,
+        host: friends[0].id,
+        canModerate: false,
+        screens: scene === "screen-mine" ? [] : [
+          { person: person(friends[0]), title: "YouTube - Google Chrome", audio: true, watching: scene.startsWith("screen-watch") },
+        ],
+        myScreen:
+          scene === "screen-mine"
+            ? { title: "Ekran 1", audio: false, quality: { maxHeight: 1080, fps: 60, bitrateKbps: 0, cursor: true }, viewers: [person(friends[0])] }
+            : null,
+      };
     case "room-call":
     case "room-call-chat":
       return {
@@ -313,6 +335,14 @@ mockIPC(
       case "set_muted":
         state.muted = (args as { muted: boolean }).muted;
         return;
+      case "screen_sources":
+        return [
+          { id: "s:1", kind: "screen", name: "Ekran 1", app: null, width: 2560, height: 1440, primary: true },
+          { id: "s:2", kind: "screen", name: "Ekran 2", app: null, width: 1920, height: 1080, primary: false },
+          { id: "w:1", kind: "window", name: "YouTube - Google Chrome", app: "chrome.exe", width: 1600, height: 900, primary: false },
+          { id: "w:2", kind: "window", name: "Counter-Strike 2", app: "cs2.exe", width: 1920, height: 1080, primary: false },
+          { id: "w:3", kind: "window", name: "Spotify Premium", app: "Spotify.exe", width: 1200, height: 800, primary: false },
+        ];
       case "music_apps":
         return [
           { pid: 1, name: "Spotify", active: true },

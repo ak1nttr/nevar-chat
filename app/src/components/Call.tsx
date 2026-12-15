@@ -6,13 +6,19 @@ import { Ambient } from "./Ambient";
 import { Loader, Rolling } from "./Bits";
 import { Icon } from "./Icon";
 import { MusicPicker, MusicStrip, useSharers } from "./Music";
+import { MyScreenPanel, ScreenPicker, ScreenStrip } from "./Screen";
+import { ScreenViewer } from "./ScreenViewer";
 import { TopBar } from "./Mark";
 import { FriendChatPanel } from "./Chat";
 import { RoomChatPanel } from "./Rooms";
 import { displayLevel, TALKING, VoiceLane } from "./VoiceLane";
 
-/** `?scene=music-pick` opens the music picker right away (used by the dev mock). */
-const firstPopover = new URLSearchParams(location.search).get("scene") === "music-pick" ? "music" : null;
+/** `?scene=music-pick` (and the screen ones) open a picker right away (used by the dev mock). */
+const firstPopover = (
+  { "music-pick": "music", "screen-pick": "screen", "screen-mine": "my-screen" } as Record<string, Popover>
+)[new URLSearchParams(location.search).get("scene") ?? ""] ?? null;
+
+type Popover = "add" | "music" | "screen" | "my-screen";
 
 /** Everyone talks to everyone directly, so a call stays small. Matches what the mesh handles well. */
 const MAX_PEOPLE = 10;
@@ -32,7 +38,7 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
   const stats = useCallStats(active);
   const elapsed = useElapsed(call.sinceMs);
   // One popover at a time over the tool island.
-  const [popover, setPopover] = useState<"add" | "music" | null>(firstPopover);
+  const [popover, setPopover] = useState<Popover | null>(firstPopover);
   const adding = popover === "add";
   const setAdding = (on: boolean) => setPopover(on ? "add" : null);
   const sharers = useSharers(stats);
@@ -83,6 +89,8 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
   const hasChat = active && (chatRoom != null || chatFriend != null);
   const showChat = hasChat && chatOpen;
   const chatUnread = chatRoom?.unread ?? chatFriend?.unread ?? 0;
+
+  const watched = active ? call.screens.find((s) => s.watching) : undefined;
 
   const settings = state.settings;
   const [myNote, myTone]: [string, "on" | "warn" | undefined] = state.muted
@@ -145,6 +153,8 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
           )}
         </div>
 
+        {watched && <ScreenViewer key={watched.person.id} state={state} share={watched} toast={toast} />}
+        {active && <ScreenStrip call={call} onSettings={() => setPopover("my-screen")} toast={toast} />}
         {active && <MusicStrip state={state} sharers={sharers} toast={toast} />}
 
         <div className="lanes">
@@ -182,6 +192,8 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
 
       <div className="island-wrap">
         {popover === "music" && <MusicPicker sharing={call.sharing} onClose={() => setPopover(null)} toast={toast} />}
+        {popover === "screen" && <ScreenPicker onClose={() => setPopover(null)} toast={toast} />}
+        {popover === "my-screen" && <MyScreenPanel call={call} onClose={() => setPopover(null)} toast={toast} />}
         {adding && (
           <div className="picker" role="dialog" aria-label={room ? "Odaya çağır" : "Görüşmeye ekle"}>
             <div className="picker-head">
@@ -263,6 +275,17 @@ export function CallScreen({ state, call, toast, onFold }: Props) {
                 aria-expanded={popover === "music"}
               >
                 <Icon name="music" />
+              </button>
+              <button
+                className={call.myScreen ? "tool sharing" : popover === "screen" ? "tool on" : "tool"}
+                onClick={() =>
+                  setPopover(popover === "screen" || popover === "my-screen" ? null : call.myScreen ? "my-screen" : "screen")
+                }
+                title={call.myScreen ? `${call.myScreen.title} paylaşılıyor` : "Ekran paylaş"}
+                aria-label="Ekran paylaş"
+                aria-expanded={popover === "screen" || popover === "my-screen"}
+              >
+                <Icon name="screen" />
               </button>
               <span className="island-sep" />
               <button className="hang" onClick={() => run(api.hangUp())}>
