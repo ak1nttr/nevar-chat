@@ -9,3 +9,5 @@ pub mod gpu;
 pub mod capture;
 #[cfg(windows)]
 pub mod encoder;
+#[cfg(windows)]
+pub mod sharer;
