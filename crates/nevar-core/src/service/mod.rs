@@ -14,7 +14,11 @@
 //! Whoever started a call is its host and may take people out of it or silence them.
 //! When the host leaves, every remaining member picks the same successor: the smallest ID.
 
+mod activity;
 pub mod control;
+mod screen;
+
+pub use screen::{MyScreenView, ScreenAudio, ScreenView, VideoSink};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -119,6 +123,8 @@ pub enum Notice {
     RoomMessage { room: String, name: String, who: String, text: String },
     /// `who` went into a room we asked to hear about.
     RoomEntered { room: String, name: String, who: String },
+    /// `name` stopped sharing the screen we were watching.
+    ScreenEnded { name: String },
     Error { message: String },
 }
 
@@ -144,6 +150,8 @@ pub struct Me {
     pub name: String,
     /// Reachable through the relays, so friends can find us.
     pub online: bool,
+    /// The game running here, whether or not friends see it (see `Settings::show_playing`).
+    pub playing: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +167,8 @@ pub struct ContactView {
     pub unread: u32,
     /// They tried to reach us with a nevar too old to talk to.
     pub outdated: bool,
+    /// The game they're playing.
+    pub playing: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -209,6 +219,8 @@ pub struct RoomMemberView {
     pub here: bool,
     /// One of our friends.
     pub friend: bool,
+    /// The game they're playing.
+    pub playing: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -302,6 +314,10 @@ pub struct CallView {
     /// The room this is the voice of.
     pub room: Option<String>,
     pub room_name: Option<String>,
+    /// Others sharing their screen in the call.
+    pub screens: Vec<ScreenView>,
+    /// Our shared screen.
+    pub my_screen: Option<MyScreenView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -378,6 +394,8 @@ struct GroupCall {
     since: Option<SystemTime>,
     /// Music we're sharing into the call.
     music: Option<Sharing>,
+    /// Shared screens: ours, and others'.
+    screens: screen::CallScreens,
 }
 
 /// Music we share. Dropping it stops the sharing.
@@ -415,6 +433,7 @@ impl GroupCall {
             connecting: HashSet::new(),
             since: None,
             music: None,
+            screens: screen::CallScreens::default(),
         }
     }
 
@@ -434,6 +453,7 @@ impl GroupCall {
         let was_member = self.members.contains(id);
         self.members.retain(|m| m != id);
         self.silenced.remove(id);
+        self.screens.remove(id);
         if let Some(audio) = &self.audio {
             audio.remove_peer(id);
         }
@@ -441,6 +461,7 @@ impl GroupCall {
         if self.room.is_some() && self.members.is_empty() {
             self.audio = None;
             self.music = None;
+            self.screens.stop_mine();
             self.since = None;
         }
         // The host left: everyone still here picks the same successor.
@@ -492,9 +513,11 @@ struct Peer {
     conn: Connection,
     /// The call or room they told us they're in.
     call: Option<CallId>,
+    /// The game they told us they're playing.
+    playing: Option<String>,
     tx: mpsc::UnboundedSender<Control>,
-    /// Writing and reading control messages, and handing out files.
-    tasks: [JoinHandle<()>; 3],
+    /// Writing and reading control messages, handing out files, receiving video.
+    tasks: [JoinHandle<()>; 4],
 }
 
 impl Drop for Peer {
@@ -545,6 +568,10 @@ struct Inner {
     mic_test: Mutex<Option<Call>>,
     /// The call whose host turned our mic off, until we or they turn it back on.
     silenced_in: Mutex<Option<CallId>>,
+    /// The game running here, as the activity watcher last saw it. Taken on its own.
+    playing: Mutex<Option<String>>,
+    /// Where frames of the screen we watch go. Taken on its own.
+    video_sink: Mutex<Option<VideoSink>>,
     // Lock order: `stored`, then `peers`, then `call`, then `guests`. Never send while
     // holding `call`: sending takes `peers`.
     call: Mutex<CallSlot>,
@@ -622,6 +649,8 @@ impl Service {
             room_chats: Mutex::new(room_chats),
             mic_test: Mutex::new(None),
             silenced_in: Mutex::new(None),
+            playing: Mutex::new(None),
+            video_sink: Mutex::new(None),
             call: Mutex::new(CallSlot::Idle),
             controls,
             ptt,
@@ -666,6 +695,7 @@ impl Service {
             chats.rooms.iter().map(|(id, c)| (*id, c.unread)).collect()
         };
         let me = self.0.node.id();
+        let playing_here = self.0.playing.lock().unwrap().clone();
         let stored = self.0.stored.lock().unwrap();
         let peers = self.0.peers.lock().unwrap();
         let my_call = self.0.call.lock().unwrap().call_id();
@@ -681,6 +711,7 @@ impl Service {
                 in_call: c.state == ContactState::Friend && peers.get(id).is_some_and(|p| p.call.is_some()),
                 unread: unread.get(id).copied().unwrap_or(0),
                 outdated: outdated.contains(id),
+                playing: peers.get(id).filter(|_| c.state == ContactState::Friend).and_then(|p| p.playing.clone()),
             })
             .collect();
 
@@ -712,6 +743,11 @@ impl Service {
                         r.is_member(id) && peers.get(id).is_some_and(|p| p.call == Some(r.id))
                     },
                     friend: stored.contacts.get(id).is_some_and(|c| c.state == ContactState::Friend),
+                    playing: if *id == me {
+                        shown_playing(&stored.settings, playing_here.as_deref())
+                    } else {
+                        peers.get(id).and_then(|p| p.playing.clone())
+                    },
                 };
                 let mut members: Vec<_> = r.members.keys().map(view).collect();
                 members.sort_by(|a, b| (a.role, a.name.to_lowercase()).cmp(&(b.role, b.name.to_lowercase())));
@@ -773,12 +809,15 @@ impl Service {
                     can_moderate: false,
                     room: None,
                     room_name: room_of_call(r.call).map(|r| r.name),
+                    screens: Vec::new(),
+                    my_screen: None,
                 }),
                 CallSlot::InCall(g) => {
                     let mut ringing: Vec<_> = g.ringing.iter().collect();
                     ringing.sort_by_key(|(_, since)| **since);
                     let room = g.room.and_then(room_of_call);
                     let phase = if g.members.is_empty() && room.is_none() { CallPhase::Outgoing } else { CallPhase::Active };
+                    let (screens, my_screen) = g.screens.views(&person);
                     Some(CallView {
                         phase,
                         caller: None,
@@ -800,6 +839,8 @@ impl Service {
                         },
                         room: room.as_ref().map(|r| r.id.to_string()),
                         room_name: room.map(|r| r.name),
+                        screens,
+                        my_screen,
                     })
                 }
             }
@@ -810,6 +851,7 @@ impl Service {
                 id: self.0.node.id().to_string(),
                 name: stored.name.clone(),
                 online: self.0.online.load(Ordering::Relaxed),
+                playing: playing_here,
             },
             contacts,
             rooms,
@@ -884,8 +926,10 @@ impl Service {
 
     pub fn set_settings(&self, settings: Settings) {
         let old = self.0.stored.lock().unwrap().settings.clone();
+        let shown_before = self.shown_playing();
         self.apply_settings(&settings);
         self.update_stored(|s| s.settings = settings.clone());
+        self.playing_changed(shown_before);
         if old.mic != settings.mic || old.speakers != settings.speakers {
             self.restart_call_audio();
             if self.0.mic_test.lock().unwrap().is_some() {
@@ -2287,6 +2331,7 @@ impl Service {
                 Err(e) => warn!(peer = %peer.fmt_short(), "couldn't add to the call: {e:#}"),
             }
         }
+        self.screen_to_newcomer(call, peer);
         self.changed();
         Ok(())
     }
@@ -2669,7 +2714,11 @@ impl Service {
             | Control::ChatFile { .. }
             | Control::Dm { .. }
             | Control::DmSync { .. }
-            | Control::DmAck { .. } => {
+            | Control::DmAck { .. }
+            | Control::Activity { .. }
+            | Control::Screen { .. }
+            | Control::Watch { .. }
+            | Control::Keyframe { .. } => {
                 unreachable!("handled by on_message")
             }
         }
@@ -2764,11 +2813,15 @@ impl Service {
             let writer = self.0.rt.spawn(write_loop(send, rx));
             let reader = self.0.rt.spawn(self.clone().read_loop(peer, conn.stable_id(), recv));
             let server = self.0.rt.spawn(self.clone().serve_files(conn.clone()));
-            peers.insert(peer, Peer { conn: conn.clone(), call: None, tx, tasks: [writer, reader, server] });
+            let video = self.receive_video(peer, conn.clone());
+            peers.insert(peer, Peer { conn: conn.clone(), call: None, playing: None, tx, tasks: [writer, reader, server, video] });
         }
         info!(peer = %peer.fmt_short(), "connected");
         self.0.outdated.lock().unwrap().remove(&peer);
         self.send_hello(peer);
+        if let Some(game) = self.shown_playing() {
+            self.send(&peer, Control::Activity { game: Some(game) });
+        }
         self.send_rooms(peer);
         let shared = self.shared_rooms(&peer);
         self.ask_for_room_messages(peer, &shared);
@@ -2869,6 +2922,10 @@ impl Service {
             Control::Rooms { ops } => self.on_room_ops(from, ops),
             Control::RoomSync { room, have } => self.on_room_sync(from, room, have),
             Control::RoomMessages { messages } => self.on_room_messages(from, messages),
+            Control::Activity { game } => self.on_activity(from, game),
+            msg @ (Control::Screen { .. } | Control::Watch { .. } | Control::Keyframe { .. }) => {
+                self.on_screen_message(from, msg)
+            }
             other => self.on_call_message(from, other),
         }
     }
@@ -2952,6 +3009,13 @@ async fn write_loop(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Contro
             break;
         }
     }
+}
+
+/// What friends see of `game`, given our settings.
+fn shown_playing(settings: &Settings, game: Option<&str>) -> Option<String> {
+    let game = game.filter(|_| settings.show_playing)?;
+    let hidden = settings.hidden_games.iter().any(|h| h.eq_ignore_ascii_case(game));
+    (!hidden).then(|| game.to_string())
 }
 
 fn clean_name(name: &str) -> Result<String> {

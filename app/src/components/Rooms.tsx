@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, AppState, describeError, Room, RoomLine, RoomMember } from "../api";
-import { Rolling } from "./Bits";
+import { Playing, Rolling } from "./Bits";
 import { Icon } from "./Icon";
 import { MediaList, useDropFiles } from "./Files";
 import { Composer, MessageList } from "./Messages";
@@ -546,7 +546,11 @@ function MemberRow({ room, member: m, me, owner, manages, run }: MemberRowProps)
         </button>
       )}
       {m.role && ROLE_NOTE[m.role] && <span className="row-note role">{ROLE_NOTE[m.role]}</span>}
-      {m.here && <span className="row-note busy">içeride</span>}
+      {m.here ? (
+        <Playing game={m.playing} lead="içeride" live />
+      ) : m.online && m.playing ? (
+        <Playing game={m.playing} />
+      ) : null}
       {menu && canAct && (
         <div className="member-menu">
           {owner && (

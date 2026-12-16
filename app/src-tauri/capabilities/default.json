@@ -21,6 +21,8 @@
     "core:window:allow-show",
     "core:window:allow-is-focused",
     "core:window:allow-is-visible",
-    "core:window:allow-unminimize"
+    "core:window:allow-unminimize",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen"
   ]
 }

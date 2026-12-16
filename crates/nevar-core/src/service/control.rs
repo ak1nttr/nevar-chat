@@ -85,6 +85,25 @@ pub enum Control {
     DmSync { upto: u64 },
     /// I have your messages up to `upto` (after each one arrives).
     DmAck { upto: u64 },
+    // New in 0.7.
+    /// The game I'm playing, or `None` when I stop (or stop showing it). Sent on connecting
+    /// while playing, then as it changes.
+    Activity { game: Option<String> },
+    /// I started sharing my screen in `call` (or stopped: `None`). Sent to newcomers too.
+    Screen { call: CallId, sharing: Option<ScreenInfo> },
+    /// I want to watch your screen (`on`), or stop watching.
+    Watch { call: CallId, on: bool },
+    /// Your picture broke up here: send one that decodes on its own.
+    Keyframe { call: CallId },
+}
+
+/// A shared screen, as others see it before watching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenInfo {
+    /// The window's title, or "Ekran 1".
+    pub title: String,
+    /// Its sound comes along.
+    pub audio: bool,
 }
 
 /// Room messages per [`Control::RoomMessages`]: at the longest, still well under [`MAX_MESSAGE`].

@@ -23,6 +23,10 @@ const paths = {
   file: "M6 3h8l4 4v14H6Z M14 3v4h4",
   folder: "M3 6h6l2 2h10v11H3Z",
   paperclip: "M20 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8",
+  screen: "M3 4h18v12H3Z M8 20h8 M12 16v4",
+  sliders: "M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 5v4 M9 15v4",
+  expand: "M4 9V4h5 M20 9V4h-5 M4 15v5h5 M20 15v5h-5",
+  shrink: "M9 4v5H4 M15 4v5h5 M9 20v-5H4 M15 20v-5h5",
   userPlus: "M3 20c0-3 2.7-5 6-5s6 2 6 5 M9 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7 M19 8v6 M16 11h6",
 } as const;
 

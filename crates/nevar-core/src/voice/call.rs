@@ -13,7 +13,7 @@ use iroh::{EndpointId, endpoint::Connection};
 use tokio::task::JoinHandle;
 
 use super::{
-    Controls, Destinations, JitterBuffer, JitterStats, Levels, Playout, Sources, receive, spawn_music_sender,
+    Controls, Destinations, JitterBuffer, LocalEcho, JitterStats, Levels, Playout, Sources, receive, spawn_music_sender,
     spawn_sender,
 };
 use crate::{
@@ -64,6 +64,8 @@ pub struct Call {
     controls: Arc<Controls>,
     /// Numbers our music packets for the whole call (see [`spawn_music_sender`]).
     music_seq: Arc<AtomicU32>,
+    /// Music we share, for our own echo canceller.
+    local_echo: LocalEcho,
     io: CallIo,
 }
 
@@ -124,13 +126,24 @@ impl Call {
         let levels = Arc::new(Levels::default());
 
         let (played_tx, played_rx) = sync_channel(ECHO_REFERENCE_QUEUE);
-        let playout = Playout::new(sources.clone(), controls.clone(), levels.clone(), Some(played_tx));
+        let local_echo = LocalEcho::default();
+        let playout = Playout::new(sources.clone(), controls.clone(), levels.clone(), Some(played_tx))
+            .with_local_echo(local_echo.clone());
         let (frames_tx, frames_rx) = sync_channel(CAPTURE_QUEUE);
         // The sender thread exits on its own once the mic (and its frame sender) is dropped.
         spawn_sender(destinations.clone(), frames_rx, played_rx, controls.clone(), levels.clone())?;
         let io = open(playout, frames_tx)?;
 
-        Ok(Self { links: Mutex::default(), sources, destinations, levels, controls, music_seq: Arc::default(), io })
+        Ok(Self {
+            links: Mutex::default(),
+            sources,
+            destinations,
+            levels,
+            controls,
+            music_seq: Arc::default(),
+            local_echo,
+            io,
+        })
     }
 
     /// The mic's and the speakers' names, when real devices are open.
@@ -171,7 +184,13 @@ impl Call {
     /// the music; dropping that stops it.
     pub fn share_music(&self) -> Result<MusicFeed> {
         let (feed, frames) = std::sync::mpsc::sync_channel(MUSIC_QUEUE);
-        spawn_music_sender(self.destinations.clone(), frames, self.controls.clone(), self.music_seq.clone())?;
+        spawn_music_sender(
+            self.destinations.clone(),
+            frames,
+            self.controls.clone(),
+            self.music_seq.clone(),
+            self.local_echo.clone(),
+        )?;
         Ok(feed)
     }
 

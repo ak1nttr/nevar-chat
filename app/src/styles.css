@@ -568,6 +568,27 @@ p {
   color: var(--accent-text);
 }
 
+/* "oynuyor · game": the game's name gives way first when the row is short. */
+.row-note.playing {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+
+/* Beside a game, the name keeps its room and the game's name gives way. */
+.row:has(.row-note.playing) .row-name {
+  flex: 0 1 auto;
+  min-width: 4ch;
+}
+
+.playing-game {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-transform: none;
+}
+
 .row .reveal {
   visibility: hidden;
 }
@@ -2669,4 +2690,297 @@ img.blurred {
   font-size: 11px;
   color: var(--faint);
   text-transform: uppercase;
+}
+
+/* ----- screen sharing ----- */
+
+.picker.wide {
+  width: min(340px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 120px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.segmented.small button {
+  height: 26px;
+  font-size: 12px;
+}
+
+.source-list {
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.picker-row.selected {
+  background: var(--soft);
+}
+
+.share-quality {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.sq-label {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--text2);
+}
+
+.sq-value {
+  text-transform: none;
+  color: var(--text);
+}
+
+.sq-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sq-row .slider {
+  flex: 1;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.check input {
+  accent-color: var(--accent);
+}
+
+.field-inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.field-inline .sq-label {
+  margin: 0;
+}
+
+.field-inline .select {
+  flex: 1;
+}
+
+.picker-go {
+  height: 34px;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 500;
+}
+
+.picker-go:disabled {
+  opacity: 0.6;
+}
+
+.screen-strip {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
+.screen-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--soft);
+}
+
+.screen-row > svg {
+  flex: none;
+  color: var(--accent-text);
+}
+
+.screen-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.screen-text strong {
+  font-weight: 500;
+}
+
+.screen-text small {
+  overflow: hidden;
+  color: var(--text2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-btn.live {
+  color: var(--accent-text);
+}
+
+/* Watching: the picture on top of the call, and on its own in fullscreen. */
+.screen-viewer {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  margin: 0 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #000;
+}
+
+.screen-viewer.full {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.sv-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  max-height: 62vh;
+  min-height: 0;
+}
+
+.screen-viewer.full .sv-stage {
+  flex: 1;
+  aspect-ratio: auto;
+}
+
+.sv-stage canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.sv-stage.fill canvas {
+  object-fit: cover;
+}
+
+.sv-wait {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  color: #bbb;
+}
+
+.sv-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  background: rgba(20, 20, 22, 0.92);
+  color: #eee;
+}
+
+.screen-viewer.full .sv-bar {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  opacity: 0;
+  transition: opacity 200ms var(--ease);
+}
+
+.screen-viewer.full:hover .sv-bar,
+.screen-viewer.full .sv-bar:focus-within {
+  opacity: 1;
+}
+
+.sv-bar .icon-btn {
+  color: #ddd;
+}
+
+.sv-bar .icon-btn.on {
+  color: #7c97ff;
+}
+
+.sv-title {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.sv-title small {
+  overflow: hidden;
+  color: #999;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sv-volume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 110px;
+}
+
+.sv-volume .slider {
+  flex: 1;
+  min-width: 0;
+}
+
+.sv-tune {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 12px;
+  background: rgba(20, 20, 22, 0.92);
+  color: #eee;
+}
+
+.screen-viewer.full .sv-tune {
+  position: absolute;
+  right: 12px;
+  bottom: 52px;
+  width: 260px;
+  border-radius: 10px;
+}
+
+.sv-tune .sq-label {
+  color: #999;
+}
+
+.sv-tune .sq-value {
+  color: #eee;
+}
+
+.look {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sv-tune .link {
+  align-self: flex-start;
+  color: #aaa;
 }

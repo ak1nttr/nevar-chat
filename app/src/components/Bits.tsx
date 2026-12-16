@@ -33,3 +33,13 @@ export function Loader() {
     </span>
   );
 }
+
+/** "oynuyor · Rust": what a friend is up to. A long game name is cut, never the lead word. */
+export function Playing({ game, lead = "oynuyor", live }: { game?: string | null; lead?: string; live?: boolean }) {
+  return (
+    <span className={`row-note playing${live ? " busy" : ""}`} title={game ? `${game} oynuyor` : undefined}>
+      {lead}
+      {game && <span className="playing-game">{"\u00a0· "}{game}</span>}
+    </span>
+  );
+}

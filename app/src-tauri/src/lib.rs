@@ -2,20 +2,23 @@
 
 mod overlay;
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use nevar_core::{
+    activity,
     EndpointId,
     hotkeys::Hotkeys,
     files::{self, FileHash},
     rooms::RoomId,
-    service::{AppState, CallStatsView, Event, FileSource, MessageView, MicTestView, RoomLineView, Service},
+    screen,
+    service::{AppState, CallStatsView, Event, FileSource, MessageView, MicTestView, RoomLineView, ScreenAudio, Service},
     store::Settings,
 };
 use serde::Serialize;
 use tauri_plugin_dialog::DialogExt;
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
+    ipc::{Channel, InvokeResponseBody},
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -76,6 +79,7 @@ fn set_name(service: State<Service>, name: String) -> CmdResult {
 
 #[tauri::command]
 async fn set_settings(app: AppHandle, service: State<'_, Service>, settings: Settings) -> CmdResult {
+    app.state::<activity::Watcher>().set_enabled(settings.show_playing);
     service.set_settings(settings);
     apply_shortcuts(&app);
     overlay::sync(&app);
@@ -106,6 +110,66 @@ async fn share_app(service: State<'_, Service>, pid: u32) -> CmdResult {
 #[tauri::command]
 fn stop_sharing(service: State<Service>) {
     service.stop_sharing();
+}
+
+// ----- screen sharing -----
+
+/// Screens and windows that can be shared.
+#[tauri::command]
+async fn screen_sources(service: State<'_, Service>) -> CmdResult<Vec<screen::sources::Source>> {
+    Ok(service.screen_sources())
+}
+
+/// Which sound goes along: "none", "window" (the shared window's app) or "app" with `pid`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+enum AudioChoice {
+    None,
+    Window,
+    App { pid: u32 },
+}
+
+#[tauri::command]
+async fn share_screen(
+    service: State<'_, Service>,
+    source: String,
+    quality: screen::sharer::Quality,
+    audio: AudioChoice,
+) -> CmdResult {
+    let audio = match audio {
+        AudioChoice::None => ScreenAudio::None,
+        AudioChoice::Window => ScreenAudio::Window,
+        AudioChoice::App { pid } => ScreenAudio::App(pid),
+    };
+    service.share_screen(&source, quality, audio).map_err(err)
+}
+
+#[tauri::command]
+fn set_screen_quality(service: State<Service>, quality: screen::sharer::Quality) {
+    service.set_screen_quality(quality);
+}
+
+#[tauri::command]
+fn stop_screen(service: State<Service>) {
+    service.stop_screen();
+}
+
+#[tauri::command]
+fn watch_screen(service: State<Service>, id: String, on: bool) -> CmdResult {
+    service.watch_screen(&parse_id(&id)?, on);
+    Ok(())
+}
+
+/// Hands frames of the screen we watch to the page's player, as raw bytes: the wire
+/// header (18 bytes, see `screen::wire`) then the H.264 data. A new channel replaces the old.
+#[tauri::command]
+fn video_channel(service: State<Service>, channel: Channel<InvokeResponseBody>) {
+    service.set_video_sink(Some(Arc::new(move |_, frame: screen::wire::VideoFrame| {
+        let mut bytes = Vec::with_capacity(screen::wire::HEADER_LEN + frame.data.len());
+        bytes.extend_from_slice(&frame.header());
+        bytes.extend_from_slice(&frame.data);
+        let _ = channel.send(InvokeResponseBody::Raw(bytes));
+    })));
 }
 
 /// Stops shortcuts from firing while the user presses keys to pick a new one.
@@ -566,6 +630,11 @@ pub fn run() {
             }))?;
             // Shared files show in the chat straight from their folder.
             app.asset_protocol_scope().allow_directory(service.files_dir(), true)?;
+            // Looks for games only while friends are to see them.
+            let playing = service.clone();
+            app.manage(activity::Watcher::start(service.settings().show_playing, move |game| {
+                playing.set_playing(game)
+            }));
             app.manage(service);
             app.manage(overlay::Overlay::default());
             let handle = app.handle().clone();
@@ -604,6 +673,12 @@ pub fn run() {
             music_apps,
             share_app,
             stop_sharing,
+            screen_sources,
+            share_screen,
+            set_screen_quality,
+            stop_screen,
+            watch_screen,
+            video_channel,
             overlay_has_content,
             overlay_menu_open,
             close_quick_menu,

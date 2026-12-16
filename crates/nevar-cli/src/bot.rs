@@ -166,7 +166,7 @@ impl Bot {
                     }
                 }
             }
-            Notice::FriendRequest { .. } => {}
+            Notice::FriendRequest { .. } | Notice::ScreenEnded { .. } => {}
             Notice::FriendAccepted { name } => println!("✓ {name} isteğimi kabul etti."),
             Notice::CallDeclined { name } => println!("☎ {name} reddetti ya da meşgul."),
             Notice::NoAnswer { name } => println!("☎ {name} açmadı."),
@@ -320,6 +320,17 @@ impl Bot {
                     println!("♪ Müzik paylaşımı durdu.");
                 }
                 _ => self.share_music(),
+            },
+            "oyun" => match fold(arg).as_str() {
+                "" => println!("Kullanım: oyun <ad>   (oyun bitti: durdurur)"),
+                "bitti" | "dur" | "kapat" => {
+                    self.service.set_playing(None);
+                    println!("🎮 Oyun bitti.");
+                }
+                _ => {
+                    self.service.set_playing(Some(arg.to_string()));
+                    println!("🎮 {arg} oynuyorum.");
+                }
             },
             "sessiz" => self.set_voice(Voice::Silent),
             "kayip" => match arg.trim_end_matches('%').parse::<u32>() {
@@ -512,6 +523,7 @@ Komutlar:
   oda takip kapat   odalara kendiliğimden girmeyi bırakır (takip aç: geri açar)
   yankı             sesini {ECHO_SECONDS} sn sonra geri yollar (görüşmede varsayılan)
   müzik             müzik kanalından stereo melodi paylaşır (müzik dur: durdurur)
+  oyun <ad>         o oyunu oynuyormuş gibi görünür (oyun bitti: durdurur)
   melodi            ses kanalından melodi çalar
   sessiz            hiçbir şey yollamaz
   kayıp <yüzde>     sana giden paketlerin bir kısmını düşürür, örn: kayıp 5

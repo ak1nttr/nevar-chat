@@ -9,6 +9,7 @@ pub mod call;
 pub mod controls;
 pub mod gate;
 pub mod jitter;
+pub mod local_echo;
 mod netsim;
 pub mod playout;
 
@@ -33,6 +34,7 @@ use tracing::{debug, warn};
 pub use call::{AudioDevices, Call, CallStats, MusicFeed, PeerStats};
 pub use controls::{Controls, TransmitMode};
 pub use jitter::{JitterBuffer, JitterStats};
+pub use local_echo::LocalEcho;
 pub use playout::{Playout, Sources};
 
 use crate::{
@@ -241,6 +243,7 @@ pub fn spawn_music_sender(
     frames: Receiver<StereoFrame>,
     controls: Arc<Controls>,
     seq: Arc<AtomicU32>,
+    local_echo: LocalEcho,
 ) -> Result<JoinHandle<()>> {
     let mut encoder = MusicEncoder::new()?;
     let handle = std::thread::Builder::new().name("music-sender".into()).spawn(move || {
@@ -260,6 +263,7 @@ pub fn spawn_music_sender(
             Err(e) => warn!("music encode failed: {e:#}"),
         };
         while let Ok(frame) = frames.recv() {
+            local_echo.push(crate::audio::downmix(&frame));
             send(&frame, 0, &mut netsim);
         }
         // Listeners stop right away instead of waiting out a gap.
