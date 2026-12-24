@@ -42,12 +42,17 @@ export function codecOf(data: Uint8Array): string | null {
   return null;
 }
 
+/** At most one request for a fresh keyframe this often, in milliseconds. */
+const ASK_EVERY = 1000;
+
 /** Decodes frames onto `canvas`. Tell it to stop when the viewer closes. */
 export class ScreenPlayer {
   private decoder: VideoDecoder | null = null;
   private codec: string | null = null;
   private waitingForKey = true;
   private stopped = false;
+  private lastAsk = -Infinity;
+  private toldFailure = false;
   private readonly ctx: CanvasRenderingContext2D | null;
 
   constructor(
@@ -56,20 +61,34 @@ export class ScreenPlayer {
     private readonly onPicture: (width: number, height: number) => void,
     /** The picture broke and needs a fresh keyframe. */
     private readonly onBroken: () => void,
+    /** This computer can't decode the stream. Told once. */
+    private readonly onFailure: (why: string) => void,
   ) {
     this.ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
   }
 
-  start() {
-    const channel = new Channel<ArrayBuffer>();
-    channel.onmessage = (bytes) => this.push(bytes);
-    return api.videoChannel(channel);
+  async start() {
+    const channel = new Channel<ArrayBuffer | number[]>();
+    // Tauri hands bytes over as a plain array when its fast path is blocked (see `connect-src`
+    // in tauri.conf.json): slow, but still a picture.
+    channel.onmessage = (bytes) => this.push(Array.isArray(bytes) ? new Uint8Array(bytes).buffer : bytes);
+    await api.videoChannel(channel);
+    // Watching started before the channel was there, so the first keyframe may have come and
+    // gone. On a still screen no other would follow: ask for one now.
+    this.askForKey();
   }
 
   stop() {
     this.stopped = true;
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
+  }
+
+  private askForKey() {
+    const now = performance.now();
+    if (this.stopped || now - this.lastAsk < ASK_EVERY) return;
+    this.lastAsk = now;
+    this.onBroken();
   }
 
   private push(bytes: ArrayBuffer) {
@@ -80,16 +99,18 @@ export class ScreenPlayer {
     if (header.key) {
       const codec = codecOf(data);
       if (codec && (codec !== this.codec || !this.decoder || this.decoder.state === "closed")) this.configure(codec);
-      this.waitingForKey = false;
-    } else if (this.waitingForKey) {
-      return;
+      this.waitingForKey = this.decoder?.state !== "configured";
     }
     const decoder = this.decoder;
-    if (!decoder || decoder.state !== "configured") return;
+    if (this.waitingForKey || !decoder || decoder.state !== "configured") {
+      this.waitingForKey = true;
+      this.askForKey();
+      return;
+    }
     // Falling behind (a slow machine): skip to the next keyframe rather than lag.
     if (!header.key && decoder.decodeQueueSize > 6) {
       this.waitingForKey = true;
-      this.onBroken();
+      this.askForKey();
       return;
     }
     decoder.decode(new EncodedVideoChunk({ type: header.key ? "key" : "delta", timestamp: header.atUs, data }));
@@ -100,11 +121,16 @@ export class ScreenPlayer {
     this.codec = codec;
     this.decoder = new VideoDecoder({
       output: (frame) => this.draw(frame),
-      error: () => {
+      error: (e) => {
         // A broken stream or a decoder that gave up: start over at the next keyframe.
+        console.error("video decoder:", codec, e);
         this.decoder = null;
         this.waitingForKey = true;
-        if (!this.stopped) this.onBroken();
+        if (!this.stopped && !this.toldFailure) {
+          this.toldFailure = true;
+          this.onFailure(e.message);
+        }
+        this.askForKey();
       },
     });
     // No hardware preference: the engine uses the graphics card when it can, and software
