@@ -49,6 +49,7 @@ export function ScreenViewer(props: { state: AppState; share: ScreenShare; toast
       (w, h) => setSize([w, h]),
       // A fresh request makes the sharer send a keyframe.
       () => api.watchScreen(id, true).catch(() => {}),
+      (why) => toast(`Görüntü çözülemedi, yeniden deneniyor: ${why}`),
     );
     player.start().catch((e) => toast(describeError(e)));
     return () => player.stop();

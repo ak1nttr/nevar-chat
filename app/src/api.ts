@@ -340,7 +340,7 @@ export const api = {
   stopScreen: () => invoke<void>("stop_screen"),
   watchScreen: (id: string, on: boolean) => invoke<void>("watch_screen", { id, on }),
   /** Frames of the screen we watch come to `channel` as raw bytes (see video.ts). */
-  videoChannel: (channel: Channel<ArrayBuffer>) => invoke<void>("video_channel", { channel }),
+  videoChannel: (channel: Channel<ArrayBuffer | number[]>) => invoke<void>("video_channel", { channel }),
   stopSharing: () => invoke<void>("stop_sharing"),
   pauseShortcuts: (paused: boolean) => invoke<void>("pause_shortcuts", { paused }),
   overlayHasContent: (has: boolean) => invoke<void>("overlay_has_content", { has }),
