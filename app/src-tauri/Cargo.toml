@@ -1,6 +1,6 @@
 [package]
 name = "nevar"
-version = "0.7.0"
+version = "0.7.1"
 description = "Voice and chat for friends"
 edition = "2024"
 
