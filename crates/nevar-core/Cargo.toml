@@ -53,3 +53,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
+
+[dev-dependencies]
+# A relay of our own that is slow on purpose, for tests/slow_viewer.rs.
+iroh-relay = { version = "1.4.1", features = ["server"] }

@@ -315,7 +315,12 @@ impl Service {
             if *watched != from {
                 return;
             }
-            (g.id, order.arrive(&frame, Instant::now()))
+            let started = order.started();
+            let arrival = order.arrive(&frame, Instant::now());
+            if !started && order.started() {
+                info!(sharer = %from.fmt_short(), w = frame.width, h = frame.height, bytes = frame.data.len(), "first video frame arrived");
+            }
+            (g.id, arrival)
         };
         match arrival {
             Arrival::Show => {
