@@ -58,6 +58,12 @@ pub struct Encoder {
     pub settings: Settings,
     /// Frames the encoder asked for and hasn't been given yet.
     wanted: u32,
+    /// Whether the last [`Encoder::encode`] took its frame, or skipped it because the
+    /// encoder was busy (a keyframe asked for then has to be asked for again).
+    pub accepted: bool,
+    /// The stream's SPS and PPS. Some encoders send them only once, but a viewer who joins
+    /// later can't start without them, so keyframes that lack them get this copy.
+    parameters: Vec<u8>,
     /// The encoder allocates its own output samples.
     provides_samples: bool,
     out_size: u32,
@@ -153,6 +159,8 @@ impl Encoder {
                 gpu: gpu.clone(),
                 settings,
                 wanted: 0,
+                accepted: false,
+                parameters: Vec::new(),
                 provides_samples,
                 out_size: info.cbSize.max(settings.width * settings.height),
                 name,
@@ -174,6 +182,7 @@ impl Encoder {
     /// earlier frames, or nothing yet. `key` asks for a keyframe.
     pub fn encode(&mut self, nv12: &ID3D11Texture2D, at_us: u64, key: bool) -> Result<Vec<Encoded>> {
         let mut out = Vec::new();
+        self.accepted = false;
         if self.events.is_some() {
             let deadline = Instant::now() + WAIT;
             self.pump(&mut out, |e, _| e.wanted > 0, deadline)?;
@@ -198,6 +207,7 @@ impl Encoder {
             sample.SetSampleDuration(10_000_000 / self.settings.fps.max(1) as i64)?;
             self.transform.ProcessInput(0, &sample, 0)?;
         }
+        self.accepted = true;
         if self.events.is_some() {
             self.wanted -= 1;
             // Low-latency encoders finish a frame within a few milliseconds: wait for it.
@@ -287,12 +297,20 @@ impl Encoder {
             let mut ptr = std::ptr::null_mut();
             let mut len = 0;
             buffer.Lock(&mut ptr, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            let mut data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             buffer.Unlock()?;
             let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || has_idr(&data);
             let at_us = (sample.GetSampleTime().unwrap_or(0) / 10).max(0) as u64;
             if data.is_empty() {
                 return Ok(None);
+            }
+            if key {
+                let own = parameter_sets(&data);
+                if own.is_empty() {
+                    data.splice(0..0, self.parameters.iter().copied());
+                } else {
+                    self.parameters = own;
+                }
             }
             Ok(Some(Encoded { data, key, at_us }))
         }
@@ -315,6 +333,27 @@ impl Drop for Encoder {
 /// An IDR picture (NAL type 5) inside Annex B data.
 pub fn has_idr(data: &[u8]) -> bool {
     nal_types(data).any(|t| t == 5)
+}
+
+/// The SPS and PPS in Annex B data, start codes included; empty when it has no SPS.
+fn parameter_sets(data: &[u8]) -> Vec<u8> {
+    let starts: Vec<usize> = (0..data.len().saturating_sub(3)).filter(|&i| data[i..i + 3] == [0, 0, 1]).collect();
+    let mut sets = Vec::new();
+    let mut has_sps = false;
+    for (n, &at) in starts.iter().enumerate() {
+        let kind = data[at + 3] & 0x1f;
+        if kind == 7 || kind == 8 {
+            has_sps |= kind == 7;
+            let mut end = starts.get(n + 1).copied().unwrap_or(data.len());
+            // The next start code's leading zero isn't ours. (A NAL unit never ends in zero.)
+            while data[end - 1] == 0 {
+                end -= 1;
+            }
+            sets.push(0);
+            sets.extend_from_slice(&data[at..end]);
+        }
+    }
+    if has_sps { sets } else { Vec::new() }
 }
 
 /// The NAL unit types in Annex B data, in order.
@@ -440,6 +479,14 @@ mod tests {
         assert_eq!(nal_types(&data).collect::<Vec<_>>(), [7, 8, 5]);
         assert!(has_idr(&data));
         assert!(!has_idr(&[0, 0, 1, 0x41, 7]));
+    }
+
+    #[test]
+    fn finds_the_parameter_sets() {
+        let data = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9];
+        assert_eq!(parameter_sets(&data), [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3]);
+        assert!(parameter_sets(&data[13..]).is_empty(), "a bare keyframe has none");
+        assert!(parameter_sets(&[]).is_empty());
     }
 }
 

@@ -283,8 +283,11 @@ impl Pipeline {
         let at_us = self.started.elapsed().as_micros() as u64;
         let encoded = if changed || self.want_key {
             let nv12 = converter.convert(&frame.texture)?;
-            let key = std::mem::take(&mut self.want_key);
-            encoder.encode(&nv12, at_us, key)?
+            let key = self.want_key;
+            let encoded = encoder.encode(&nv12, at_us, key)?;
+            // A busy encoder skips the frame: then the keyframe is still owed.
+            self.want_key = key && !encoder.accepted;
+            encoded
         } else {
             encoder.poll()?
         };
